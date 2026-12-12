@@ -1,0 +1,59 @@
+name: Deploy Cloud Run Job
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "medice_job_bot.py"
+      - "Dockerfile"
+      - "requirements.txt"
+      - ".github/workflows/deploy-cloud-run.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-cloud-run-job
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: Build & Update Cloud Run Job
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build image & update Cloud Run Job
+        env:
+          SA_EMAIL: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          EXPLICIT_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          REGION: ${{ vars.GCP_REGION || 'europe-west1' }}
+          JOB_NAME: ${{ vars.GCP_JOB_NAME || 'pharma-job-bot' }}
+        run: |
+          if [ -n "$EXPLICIT_PROJECT_ID" ]; then
+            PROJECT_ID="$EXPLICIT_PROJECT_ID"
+          else
+            TMP_DOMAIN="${SA_EMAIL#*@}"
+            PROJECT_ID="${TMP_DOMAIN%.iam.gserviceaccount.com}"
+          fi
+
+          gcloud run jobs deploy "$JOB_NAME" \
+            --source . \
+            --region "$REGION" \
+            --project "$PROJECT_ID" \
+            --quiet
