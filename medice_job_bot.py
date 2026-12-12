@@ -9,7 +9,8 @@ import base64
 import json
 from datetime import datetime, date, timedelta
 from email.message import EmailMessage
-from urllib.parse import quote_plus, urlencode, urlsplit, urlunsplit, parse_qsl
+from urllib.parse import quote_plus, urlencode, urljoin, urlsplit, urlunsplit, parse_qsl
+import xml.etree.ElementTree as ET
 import requests
 from bs4 import BeautifulSoup
 from jinja2 import Environment, select_autoescape
@@ -64,6 +65,7 @@ ROLE_CATEGORIES = [
             re.compile(r"\bscientific\s+liaison\b", re.I),
             re.compile(r"\bfield\s+scientific\s+(?:advisor|manager|liaison)\b", re.I),
             re.compile(r"\bmedical\s+field\b", re.I),
+            re.compile(r"\bregional\s+medical\s+(?:advisor|liaison|manager|lead|director)\b", re.I),
         ],
     ),
     (
@@ -72,10 +74,13 @@ ROLE_CATEGORIES = [
         1,
         [
             re.compile(r"\bpatient\s+advocacy\b", re.I),
+            re.compile(r"\bpatient\s+advocate\b", re.I),
             re.compile(r"\bpatient\s+engagement\b", re.I),
             re.compile(r"\bpatient\s+affairs\b", re.I),
             re.compile(r"\bpatient\s+relations\b", re.I),
             re.compile(r"\bpatient\s+partnerships?\b", re.I),
+            re.compile(r"\bpatient\s+journey\s+partner\b", re.I),
+            re.compile(r"\bpatient\s+pathway\b", re.I),
             re.compile(r"\bpatient\s+centricity\b", re.I),
             re.compile(r"\bpatient\s+experience\b", re.I),
             re.compile(r"\bpatient\s+empowerment\b", re.I),
@@ -92,6 +97,7 @@ ROLE_CATEGORIES = [
         2,
         [
             re.compile(r"\bmedical\s+affairs\b", re.I),
+            re.compile(r"\bscientific\s+affairs\b", re.I),
             re.compile(r"\bmedical\s+advisor\b", re.I),
             re.compile(r"\bscientific\s+advisor\b", re.I),
             re.compile(r"\bmedical\s+manager\b", re.I),
@@ -131,10 +137,10 @@ ROLE_CATEGORIES = [
 # Negative exclusions: student/entry-level, IT/SAP, production, safety/coding/writing, pure sales
 NEGATIVE_TITLE_PATTERNS = [
     # Entry-level / Students (10+ years experience profile)
-    re.compile(r"\bwerkstudent(?:in|en)?\b", re.I),
+    re.compile(r"werkstudent(?:in|en)?\b", re.I),
     re.compile(r"\bworking\s+student\b", re.I),
     re.compile(r"\bstudent(?:in|en|ische\w*)?\b", re.I),
-    re.compile(r"\bpraktik(?:um|ant(?:in)?)\b", re.I),
+    re.compile(r"praktik(?:um|ant(?:in|en)?)\b", re.I),
     re.compile(r"\bintern(?:ship)?\b", re.I),
     re.compile(r"\bausbildung(?:sstelle)?\b", re.I),
     re.compile(r"\bazubi\b", re.I),
@@ -221,11 +227,12 @@ FOREIGN_LOCATION_PATTERN = re.compile(
     r"(?:\b(?:united\s+states|u\.s\.a?\.|usa|united\s+kingdom|england|scotland|wales|"
     r"switzerland|schweiz|suisse|zurich|zürich|basel|geneva|zug|france|paris|lyon|"
     r"spain|madrid|barcelona|italy|milano|milan|rome|roma|netherlands|amsterdam|"
-    r"belgium|brussels|poland|warsaw|canada|toronto|india|bangalore|hyderabad|mumbai|"
-    r"china|shanghai|beijing|japan|tokyo|singapore|australia|sydney|melbourne|"
-    r"brazil|mexico|ireland|dublin|sweden|stockholm|denmark|copenhagen|norway|oslo|"
+    r"belgium|brussels|poland|warsaw|canada|toronto|india|bangalore|hyderabad|mumbai|kolkata|west\s+bengal|"
+    r"china|shanghai|beijing|shenyang|liaoning|guangzhou|shenzhen|japan|tokyo|osaka|singapore|australia|sydney|melbourne|"
+    r"brazil|mexico|ireland|dublin|sweden|stockholm|denmark|copenhagen|hørsholm|ballerup|norway|oslo|"
     r"austria|österreich|vienna|wien|czech|prague|hungary|budapest|portugal|lisbon|"
-    r"israel|korea|taiwan|south\s+africa|argentina|colombia|chile|turkey|greece|finland)\b|"
+    r"israel|korea|seoul|taiwan|south\s+africa|argentina|colombia|chile|turkey|greece|finland|"
+    r"mea|apac|latam|middle\s+east|latin\s+america|north\s+america)\b|"
     r",\s*(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|"
     r"MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC)\b)",
     re.I,
@@ -371,7 +378,44 @@ COMPANY_COLORS = {
     "Alnylam": "#008080",
     "Incyte": "#005a9c",
     "Grünenthal": "#007833",
-    "Sobi": "#e67e22"
+    "Sobi": "#e67e22",
+    # Expanded Germany-wide Pharma & Rare Disease Biotech
+    "Insmed": "#0f766e",
+    "Sandoz": "#003da5",
+    "LEO Pharma": "#0057b8",
+    "Recordati": "#1d4ed8",
+    "STADA": "#004f9f",
+    "Santen": "#0284c7",
+    "Mirum": "#0d9488",
+    "BridgeBio": "#2563eb",
+    "Ascendis Pharma": "#0369a1",
+    "ALK-Abelló": "#1e3a8a",
+    "Merz": "#003057",
+    # Wave 2: Complete vfa, Rare Disease Biotech, Specialty Pharma & CSOs
+    "Genmab": "#00829b",
+    "Organon": "#d5006d",
+    "BioMarin": "#00558c",
+    "Regeneron": "#0066b2",
+    "Idorsia": "#009688",
+    "Octapharma": "#004c97",
+    "Pharming": "#1e40af",
+    "Theramex": "#7c3aed",
+    "Rhythm Pharmaceuticals": "#0f766e",
+    "Inizio Engage": "#6d28d9",
+    "Pierre Fabre": "#0055a4",
+    "argenx": "#1d4ed8",
+    "BeOne": "#00338d",
+    "Moderna": "#e11d48",
+    "Jazz Pharmaceuticals": "#1e3a8a",
+    "Galderma": "#334155",
+    "Almirall": "#0284c7",
+    "Ferring": "#0369a1",
+    "Viatris": "#5b21b6",
+    "PTC Therapeutics": "#047857",
+    "Otsuka": "#005bac",
+    "Mundipharma": "#0d9488",
+    "IQVIA": "#00629b",
+    "Amplity Health": "#4338ca"
 }
 
 # Premium Responsive HTML Email Template (Corporate Design Layout)
@@ -988,10 +1032,12 @@ class TalentBrewScraper(BaseScraper):
         active_facet_id = self.active_facet_id
         facet_type = self.facet_type
         facet_count = self.facet_count
+        facet_field_name = ""
         if de_checkbox:
             active_facet_id = de_checkbox.get("data-id", self.active_facet_id)
             facet_type = de_checkbox.get("data-facet-type", self.facet_type)
             facet_count = de_checkbox.get("data-count", self.facet_count)
+            facet_field_name = de_checkbox.get("data-field-name", "")
 
         ajax_url = f"https://{self.domain}/search-jobs/results"
         keywords_to_query = list(PROFILE_SEARCH_QUERIES) if ENABLE_ROLE_FILTER else [""]
@@ -1012,6 +1058,8 @@ class TalentBrewScraper(BaseScraper):
                     "Distance": results_data.get("data-distance", "50"),
                     "Keywords": kw,
                     "Location": results_data.get("data-location", ""),
+                    "LocationPath": results_data.get("data-location-path", ""),
+                    "LocationType": results_data.get("data-location-type", ""),
                     "Latitude": results_data.get("data-latitude", ""),
                     "Longitude": results_data.get("data-longitude", ""),
                     "ShowRadius": results_data.get("data-show-radius", "False"),
@@ -1032,7 +1080,7 @@ class TalentBrewScraper(BaseScraper):
                     "FacetFilters[0].Count": facet_count,
                     "FacetFilters[0].Display": self.display,
                     "FacetFilters[0].IsApplied": "true",
-                    "FacetFilters[0].FieldName": ""
+                    "FacetFilters[0].FieldName": facet_field_name
                 }
                 
                 try:
@@ -1162,6 +1210,9 @@ class AstraZenecaScraper(BaseScraper):
             return []
 
 class WorkdayScraper(BaseScraper):
+    _last_request_ts = 0.0
+    _min_interval = float(os.environ.get("WORKDAY_MIN_INTERVAL", 2.0))
+
     def __init__(self, company_name, host, tenant, site, search_text="Germany", applied_facets=None, limit=20, url_prefix=None):
         self.host = host
         self.tenant = tenant
@@ -1171,6 +1222,14 @@ class WorkdayScraper(BaseScraper):
         self.limit = limit
         self.url_prefix = url_prefix or f"https://{host}/{site}"
         super().__init__(company_name, f"https://{host}/wday/cxs/{tenant}/{site}/jobs")
+
+    @classmethod
+    def _pace_workday(cls):
+        now = time.monotonic()
+        wait = cls._min_interval - (now - cls._last_request_ts)
+        if wait > 0:
+            time.sleep(wait)
+        cls._last_request_ts = time.monotonic()
 
     def _discover_germany_facet(self, facets):
         """Recursively inspects Workday facets to find a Germany country facet."""
@@ -1204,7 +1263,7 @@ class WorkdayScraper(BaseScraper):
         active_facets = dict(self.applied_facets)
 
         def query_workday(search_text, facets, offset=0):
-            time.sleep(0.5)  # Polite pacing to minimize Workday 429 throttling
+            WorkdayScraper._pace_workday()  # Global polite pacing to minimize Workday 429 throttling
             payload = {
                 "limit": self.limit,
                 "offset": offset,
@@ -1251,19 +1310,24 @@ class WorkdayScraper(BaseScraper):
                 })
 
         try:
-            # First request: use configured country facet or probe with Medical Germany to discover Germany facet
+            # First request: if no facet configured, query with search_text ("Germany") once!
+            # Many Pharma/Biotech DE portals have <= 20 Germany jobs, completing in 1 single request.
             if not active_facets:
-                first_data = query_workday("Medical", {}, offset=0)
+                first_data = query_workday(self.search_text, {}, offset=0)
+                process_postings(first_data.get("jobPostings", []))
                 discovered = self._discover_germany_facet(first_data.get("facets"))
                 if discovered:
                     active_facets = discovered
+                elif first_data.get("total", 0) <= self.limit:
+                    print(f"  Found {len(jobs)} candidate jobs")
+                    return jobs
 
             if active_facets:
                 # Germany facet is active: first check total Germany jobs (many pharma DE portals have <60 total jobs!)
                 base_data = query_workday("", active_facets, offset=0)
                 total_de = base_data.get("total", 0)
                 process_postings(base_data.get("jobPostings", []))
-                if total_de <= 80:
+                if total_de <= 60:
                     # Paginate all Germany jobs directly (catches 100% of German & English titles)
                     offset = self.limit
                     while offset < total_de:
@@ -1274,7 +1338,7 @@ class WorkdayScraper(BaseScraper):
                         process_postings(postings)
                         offset += self.limit
                 else:
-                    # Large Germany portal (>80 jobs): run targeted profile keyword queries within Germany
+                    # Large Germany portal (>60 jobs): run targeted profile keyword queries within Germany
                     for kw in ("Medical", "MSL", "Patient", "Affairs"):
                         kw_data = query_workday(kw, active_facets, offset=0)
                         process_postings(kw_data.get("jobPostings", []))
@@ -1282,11 +1346,11 @@ class WorkdayScraper(BaseScraper):
                             kw_data2 = query_workday(kw, active_facets, offset=self.limit)
                             process_postings(kw_data2.get("jobPostings", []))
             else:
-                # No country facet discovered: run targeted Germany + keyword queries
+                # No country facet discovered & >20 matches: run targeted Germany + keyword queries
                 search_terms = (
                     ("Medical Germany", "MSL Germany", "Patient Germany", "Affairs Germany")
                     if ENABLE_ROLE_FILTER
-                    else (self.search_text,)
+                    else ()
                 )
                 for term in search_terms:
                     data = query_workday(term, {}, offset=0)
@@ -2000,195 +2064,449 @@ class EisaiScraper(BaseScraper):
             print(f"  Eisai scraping failed: {e}")
             return []
 
+class WorkableScraper(BaseScraper):
+    def __init__(self, company_name, account_slug, country="Germany", country_code="DE"):
+        super().__init__(company_name, f"https://apply.workable.com/api/v3/accounts/{account_slug}/jobs")
+        self.account_slug = account_slug
+        self.country = country
+        self.country_code = country_code
+
+    def fetch_jobs(self, session):
+        print(f"[{self.company_name}] Scraping Workable API...")
+        jobs = []
+        seen = set()
+        token = None
+        try:
+            for _ in range(10):
+                payload = {
+                    "query": "",
+                    "location": [{"country": self.country, "countryCode": self.country_code}],
+                    "department": [],
+                    "worktype": [],
+                    "remote": [],
+                }
+                if token:
+                    payload["token"] = token
+                r = session.post(self.base_url, json=payload, headers={"Accept": "application/json"}, timeout=15)
+                r.raise_for_status()
+                data = r.json()
+                results = data.get("results", [])
+                if not results:
+                    break
+                for item in results:
+                    shortcode = item.get("shortcode")
+                    title = item.get("title")
+                    if not (shortcode and title) or shortcode in seen:
+                        continue
+                    seen.add(shortcode)
+                    loc_obj = item.get("location") or {}
+                    loc_parts = [p for p in (loc_obj.get("city"), loc_obj.get("region"), loc_obj.get("country")) if p]
+                    location = ", ".join(loc_parts) or "Deutschland"
+                    if item.get("remote") and "remote" not in location.lower():
+                        location = f"{location} (Remote)"
+                    dept = item.get("department")
+                    if isinstance(dept, list):
+                        dept = ", ".join(str(d) for d in dept if d)
+                    jobs.append({
+                        "title": title,
+                        "url": f"https://apply.workable.com/{self.account_slug}/j/{shortcode}/",
+                        "location": location,
+                        "start_date": item.get("published"),
+                        "level": dept or self.company_name,
+                    })
+                token = data.get("nextPage")
+                if not token:
+                    break
+            print(f"  Found {len(jobs)} candidate jobs")
+            return jobs
+        except Exception as e:
+            print(f"  {self.company_name} Workable scraping failed: {e}")
+            return jobs
+
+
+class TeamtailorRssScraper(BaseScraper):
+    def __init__(self, company_name, rss_url):
+        super().__init__(company_name, rss_url)
+
+    def fetch_jobs(self, session):
+        print(f"[{self.company_name}] Scraping Teamtailor RSS...")
+        jobs = []
+        try:
+            r = session.get(self.base_url, timeout=15)
+            r.raise_for_status()
+            root = ET.fromstring(r.content)
+            for item in root.findall(".//item"):
+                title = (item.findtext("title") or "").strip()
+                link = (item.findtext("link") or "").strip()
+                pub_date = (item.findtext("pubDate") or "").strip()
+                if not (title and link):
+                    continue
+                loc_parts = []
+                for elem in item.iter():
+                    tag = elem.tag.split("}")[-1].lower()
+                    if tag in ("city", "country", "name") and elem.text and elem.text.strip():
+                        val = elem.text.strip()
+                        if val not in loc_parts:
+                            loc_parts.append(val)
+                remote_status = (item.findtext("remoteStatus") or "").strip()
+                location = ", ".join(loc_parts) if loc_parts else "Deutschland"
+                if remote_status.lower() == "fully" and "remote" not in location.lower():
+                    location = f"{location} (Remote)"
+                if not is_germany_location(location, title):
+                    continue
+                jobs.append({
+                    "title": title,
+                    "url": link,
+                    "location": location,
+                    "start_date": pub_date,
+                    "level": self.company_name,
+                })
+            print(f"  Found {len(jobs)} candidate jobs")
+            return jobs
+        except Exception as e:
+            print(f"  {self.company_name} Teamtailor RSS scraping failed: {e}")
+            return []
+
+
+class SoftgardenScraper(BaseScraper):
+    def __init__(self, company_name, subdomain):
+        super().__init__(company_name, f"https://{subdomain}.softgarden.io/de/vacancies")
+        self.subdomain = subdomain
+
+    def fetch_jobs(self, session):
+        print(f"[{self.company_name}] Scraping Softgarden...")
+        jobs = []
+        seen = set()
+        try:
+            r = session.get(self.base_url, timeout=15)
+            r.raise_for_status()
+            soup = BeautifulSoup(r.text, "html.parser")
+            for card in soup.select("div.matchElement"):
+                a = card.find("a", href=re.compile(r"/job/"))
+                if not a:
+                    continue
+                title = a.get_text(" ", strip=True)
+                url = urljoin(self.base_url, a["href"])
+                if not title or url in seen:
+                    continue
+                seen.add(url)
+                card_text = card.get_text(" | ", strip=True)
+                m_date = re.search(r"\b(\d{2}\.\d{2}\.\d{2,4})\b", card_text)
+                start_date = m_date.group(1) if m_date else None
+                vals = [el.get_text(" ", strip=True) for el in card.select(".matchValue") if el.get_text(strip=True)]
+                location = vals[-1] if len(vals) >= 2 else "Deutschland"
+                level = vals[2] if len(vals) >= 4 else self.company_name
+                jobs.append({
+                    "title": title,
+                    "url": url,
+                    "location": location,
+                    "start_date": start_date,
+                    "level": level,
+                })
+            print(f"  Found {len(jobs)} candidate jobs")
+            return jobs
+        except Exception as e:
+            print(f"  {self.company_name} Softgarden scraping failed: {e}")
+            return []
+
+
+class BioMarinScraper(BaseScraper):
+    def __init__(self):
+        super().__init__("BioMarin", "https://www.biomarin.com/wp-json/bmrn/v1/jobs")
+
+    def fetch_jobs(self, session):
+        print(f"[{self.company_name}] Scraping BioMarin WP JSON API (incl. Amicus)...")
+        jobs = []
+        seen = set()
+        detail_fetches = 0
+        try:
+            for kw in ("Germany", "Deutschland"):
+                r = session.get(self.base_url, params={"keyword": kw}, timeout=15)
+                r.raise_for_status()
+                html_str = r.json().get("html", "")
+                soup = BeautifulSoup(html_str, "html.parser")
+                for card in soup.select("article.job"):
+                    a = card.find("a", href=True)
+                    if not a:
+                        continue
+                    url = a["href"].split("?")[0]
+                    if url in seen:
+                        continue
+                    seen.add(url)
+                    h3 = card.find(["h2", "h3"])
+                    title = h3.get_text(" ", strip=True) if h3 else a.get_text(" ", strip=True)
+                    meta = card.find("p", class_="meta")
+                    location = meta.get_text(" ", strip=True) if meta else "Deutschland"
+                    if not title or not self._pre_matches_profile(title, location):
+                        continue
+                    start_date = None
+                    if detail_fetches < self.max_detail_requests:
+                        start_date = self._fetch_page_and_match(
+                            session,
+                            url,
+                            r'itemprop="datePosted"\s+content="([^"]+)"',
+                            group_index=1,
+                            use_raw_html=True,
+                        )
+                        detail_fetches += 1
+                    jobs.append({
+                        "title": title,
+                        "url": url,
+                        "location": location,
+                        "start_date": start_date,
+                        "level": "BioMarin / Amicus",
+                    })
+            print(f"  Found {len(jobs)} candidate jobs")
+            return jobs
+        except Exception as e:
+            print(f"  BioMarin scraping failed: {e}")
+            return jobs
+
+
+class RegeneronScraper(BaseScraper):
+    def __init__(self):
+        super().__init__("Regeneron", "https://careers.regeneron.com/en/jobs/?search=Germany&pagesize=50")
+
+    def fetch_jobs(self, session):
+        print(f"[{self.company_name}] Scraping Regeneron careers...")
+        jobs = []
+        seen = set()
+        detail_fetches = 0
+        try:
+            r = session.get(self.base_url, timeout=15)
+            r.raise_for_status()
+            soup = BeautifulSoup(r.text, "html.parser")
+            for a in soup.find_all("a", href=re.compile(r"/en/jobs/r\d+|/en/jobs/\d+", re.I)):
+                href = a["href"]
+                url = f"https://careers.regeneron.com{href}" if href.startswith("/") else href
+                if url in seen:
+                    continue
+                seen.add(url)
+                title = a.get_text(" ", strip=True)
+                if not title or len(title) < 3:
+                    continue
+                card = a.find_parent(class_=re.compile(r"card|job", re.I)) or a.parent.parent
+                location = "Deutschland"
+                if card:
+                    card_text = card.get_text(" | ", strip=True)
+                    m_loc = re.search(r"Location\s*\|\s*:\s*\|\s*([^|]+)", card_text)
+                    if m_loc:
+                        location = m_loc.group(1).strip()
+                if not self._pre_matches_profile(title, location):
+                    continue
+                start_date = None
+                if detail_fetches < self.max_detail_requests:
+                    start_date = self._fetch_page_and_match(
+                        session,
+                        url,
+                        r'article:published_time"\s+content="([^"]+)"',
+                        group_index=1,
+                        use_raw_html=True,
+                    )
+                    detail_fetches += 1
+                jobs.append({
+                    "title": title,
+                    "url": url,
+                    "location": location,
+                    "start_date": start_date,
+                    "level": self.company_name,
+                })
+            print(f"  Found {len(jobs)} candidate jobs")
+            return jobs
+        except Exception as e:
+            print(f"  Regeneron scraping failed: {e}")
+            return jobs
+
+
+class JazzHRScraper(BaseScraper):
+    def __init__(self, company_name, subdomain):
+        super().__init__(company_name, f"https://{subdomain}.applytojob.com/apply")
+
+    def fetch_jobs(self, session):
+        print(f"[{self.company_name}] Scraping JazzHR...")
+        jobs = []
+        seen = set()
+        detail_fetches = 0
+        try:
+            r = session.get(self.base_url, timeout=15)
+            r.raise_for_status()
+            soup = BeautifulSoup(r.text, "html.parser")
+            for a in soup.find_all("a", href=re.compile(r"/apply/[a-zA-Z0-9]+/")):
+                url = a["href"]
+                if url in seen:
+                    continue
+                seen.add(url)
+                title = a.get_text(" ", strip=True)
+                if not title or len(title) < 3:
+                    continue
+                li = a.find_parent("li")
+                location = "Deutschland"
+                if li:
+                    meta_items = [el.get_text(" ", strip=True) for el in li.find_all("li") if el.get_text(strip=True)]
+                    if meta_items:
+                        location = meta_items[0]
+                if not self._pre_matches_profile(title, location):
+                    continue
+                start_date = None
+                if detail_fetches < self.max_detail_requests:
+                    start_date = self._fetch_page_and_match(
+                        session, url, r'"datePosted"\s*:\s*"([^"]+)"', group_index=1, use_raw_html=True
+                    )
+                    detail_fetches += 1
+                jobs.append({
+                    "title": title,
+                    "url": url,
+                    "location": location,
+                    "start_date": start_date,
+                    "level": self.company_name,
+                })
+            print(f"  Found {len(jobs)} candidate jobs")
+            return jobs
+        except Exception as e:
+            print(f"  {self.company_name} JazzHR scraping failed: {e}")
+            return jobs
+
+
+class AvatureScraper(BaseScraper):
+    def __init__(self, company_name, search_base_url, detail_path_marker="/JobDetail/"):
+        super().__init__(company_name, search_base_url.rstrip("/"))
+        self.detail_path_marker = detail_path_marker
+
+    def fetch_jobs(self, session):
+        print(f"[{self.company_name}] Scraping Avature portal...")
+        queries = list(PROFILE_SEARCH_QUERIES) if ENABLE_ROLE_FILTER else [""]
+        jobs = []
+        seen = set()
+        detail_fetches = 0
+        try:
+            for kw in queries:
+                url_q = f"{self.base_url}/{quote_plus(kw)}?jobRecordsPerPage=50" if kw else f"{self.base_url}/?jobRecordsPerPage=50"
+                r = session.get(url_q, timeout=15)
+                r.raise_for_status()
+                soup = BeautifulSoup(r.text, "html.parser")
+                for a in soup.find_all("a", href=True):
+                    href = a["href"]
+                    if self.detail_path_marker not in href or href.startswith("mailto:"):
+                        continue
+                    if any(soc in href.lower() for soc in ("facebook.com", "linkedin.com", "twitter.com", "xing.com", "_linkedin")):
+                        continue
+                    url = urljoin(self.base_url + "/", href)
+                    if url in seen:
+                        continue
+                    seen.add(url)
+                    title = a.get_text(" ", strip=True)
+                    if not title or len(title) < 4:
+                        continue
+                    card = a.find_parent(["article", "li", "div"])
+                    location = "Deutschland"
+                    if card:
+                        m_loc = re.search(r"\b(Germany|Deutschland|Berlin|München|Munich|Frankfurt|Hamburg|Köln|Düsseldorf|Stuttgart|Remote|Home[\s-]?Office)\b[^|\n]{0,30}", card.get_text(" | ", strip=True), re.I)
+                        if m_loc:
+                            location = m_loc.group(0).strip()
+                    if not self._pre_matches_profile(title, location):
+                        continue
+                    start_date = None
+                    if detail_fetches < self.max_detail_requests:
+                        start_date = self._fetch_page_and_match(
+                            session, url, r'"datePosted"\s*:\s*"([^"]+)"', group_index=1, use_raw_html=True
+                        )
+                        detail_fetches += 1
+                    jobs.append({
+                        "title": title,
+                        "url": url,
+                        "location": location,
+                        "start_date": start_date,
+                        "level": self.company_name,
+                    })
+            print(f"  Found {len(jobs)} candidate jobs")
+            return jobs
+        except Exception as e:
+            print(f"  {self.company_name} Avature scraping failed: {e}")
+            return jobs
+
+
 # --- SCRAPER REGISTRY ---
+# Note: Workday scrapers are interleaved with non-Workday scrapers (and rotated across
+# wd1 / wd3 / wd5 / wd103 / wd115 / wd504 shards) to avoid Cloudflare edge burst 429s.
 
 SCRAPERS = [
-    # --- Top Pharma Prioritätsliste (MSL, Medical Affairs & Patient Advocacy) ---
-    WorkdayScraper(
-        "Roche", 
-        "roche.wd3.myworkdayjobs.com", 
-        "roche", 
-        "roche-ext", 
-        search_text="Germany"
-    ),
+    # --- Top Pharma, Rare Disease, Biotech & CSOs (deutschlandweit, 75 aktive Firmen) ---
+    WorkdayScraper("Roche", "roche.wd3.myworkdayjobs.com", "roche", "roche-ext", search_text="Germany"),
     NovartisScraper(),
     AstraZenecaScraper(),
-    PhenomScraper(
-        "MSD", 
-        "https://jobs.msd.com/gb/en/search-results?keywords=Germany", 
-        "https://jobs.msd.com/gb/en/job"
-    ),
-    WorkdayScraper(
-        "BMS", 
-        "bristolmyerssquibb.wd5.myworkdayjobs.com", 
-        "bristolmyerssquibb", 
-        "BMS", 
-        search_text="Germany"
-    ),
+    WorkdayScraper("Bayer", "bayer.wd103.myworkdayjobs.com", "bayer", "Bayer_External_Career_Site", search_text="Germany"),
+    PhenomScraper("MSD", "https://jobs.msd.com/gb/en/search-results?keywords=Germany", "https://jobs.msd.com/gb/en/job"),
     AbbVieScraper(),
+    WorkdayScraper("BMS", "bristolmyerssquibb.wd5.myworkdayjobs.com", "bristolmyerssquibb", "BMS", search_text="Germany"),
     JNJScraper(),
-    TalentBrewScraper(
-        "Sanofi",
-        "jobs.sanofi.com",
-        "/de/jobsuche",
-        "2921044", "2", "50", "Deutschland"
-    ),
+    TalentBrewScraper("Sanofi", "jobs.sanofi.com", "/de/jobsuche", "2921044", "2", "50", "Deutschland"),
     PfizerScraper(),
-    SuccessFactorsScraper(
-        "Bayer",
-        "jobs.bayer.com",
-        "/search/?q=&locationsearch=Germany",
-        location="Germany",
-        locale="de_DE"
-    ),
-    SuccessFactorsScraper(
-        "Boehringer Ingelheim",
-        "jobs.boehringer-ingelheim.com",
-        "/search/?q=&locationsearch=Germany",
-        location="Germany",
-        locale="de_DE"
-    ),
-    WorkdayScraper(
-        "Eli Lilly", 
-        "lilly.wd115.myworkdayjobs.com", 
-        "lilly", 
-        "LLY", 
-        search_text="Germany"
-    ),
-    TalentBrewScraper(
-        "Takeda",
-        "jobs.takeda.com",
-        "/search-jobs/Germany/1113/2/2921044/51x5/10x5/50/2",
-        "2921044", "2", "50", "Germany"
-    ),
-    WorkdayScraper(
-        "Amgen", 
-        "amgen.wd1.myworkdayjobs.com", 
-        "amgen", 
-        "Careers", 
-        search_text="Germany",
-        applied_facets={"LocationCountry": ["dcc5b7608d8644b3a93716604e78e995"]}
-    ),
-    WorkdayScraper(
-        "Gilead", 
-        "gilead.wd1.myworkdayjobs.com", 
-        "gilead", 
-        "gileadcareers", 
-        search_text="Germany"
-    ),
+    SuccessFactorsScraper("Boehringer Ingelheim", "jobs.boehringer-ingelheim.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="de_DE"),
+    TalentBrewScraper("Takeda", "jobs.takeda.com", "/search-jobs/Germany/1113/2/2921044/51x5/10x5/50/2", "2921044", "2", "50", "Germany"),
+    WorkdayScraper("Eli Lilly", "lilly.wd115.myworkdayjobs.com", "lilly", "LLY", search_text="Germany"),
     MerckScraper(),
-    WorkdayScraper(
-        "Biogen", 
-        "biibhr.wd3.myworkdayjobs.com", 
-        "biibhr", 
-        "external", 
-        search_text="Germany"
-    ),
-    PhenomScraper(
-        "GSK", 
-        "https://jobs.gsk.com/gb/en/search-results?keywords=Germany", 
-        "https://jobs.gsk.com/gb/en/job"
-    ),
-    SuccessFactorsScraper(
-        "Daiichi Sankyo",
-        "careers.daiichisankyo.com",
-        "/search/?q=&locationsearch=Germany",
-        location="Germany",
-        locale="en_US"
-    ),
-    SuccessFactorsScraper(
-        "Novo Nordisk",
-        "careers.novonordisk.com",
-        "/search/?q=&locationsearch=Germany",
-        location="Germany",
-        locale="de_DE"
-    ),
-    SuccessFactorsScraper(
-        "Astellas",
-        "careers.astellas.com",
-        "/search/?q=&locationsearch=Germany",
-        location="Germany",
-        locale="en_US"
-    ),
-    PhenomScraper(
-        "UCB", 
-        "https://careers.ucb.com/global/en/search-results?keywords=Germany", 
-        "https://careers.ucb.com/global/en/job"
-    ),
-    WorkdayScraper(
-        "Vertex", 
-        "vrtx.wd501.myworkdayjobs.com", 
-        "vrtx", 
-        "Vertex_Careers", 
-        search_text="Germany"
-    ),
-    WorkdayScraper(
-        "CSL Behring", 
-        "csl.wd1.myworkdayjobs.com", 
-        "csl", 
-        "CSL_External", 
-        search_text="Germany"
-    ),
-    SuccessFactorsScraper(
-        "BioNTech",
-        "jobs.biontech.com",
-        "/search/?q=&locationsearch=Germany",
-        location="Germany",
-        locale="de_DE"
-    ),
-    WorkdayScraper(
-        "Ipsen", 
-        "ipsen.wd103.myworkdayjobs.com", 
-        "ipsen", 
-        "Ipsen_Careers", 
-        search_text="Germany"
-    ),
-    SuccessFactorsScraper(
-        "Servier",
-        "jobs.servier.com",
-        "/search/?q=&locationsearch=Germany",
-        location="Germany",
-        locale="de_DE"
-    ),
+    PhenomScraper("GSK", "https://jobs.gsk.com/gb/en/search-results?keywords=Germany", "https://jobs.gsk.com/gb/en/job"),
+    WorkdayScraper("argenx", "argenx.wd3.myworkdayjobs.com", "argenx", "External_Careers", search_text="Germany"),
+    BioMarinScraper(),
+    RegeneronScraper(),
+    WorkdayScraper("Amgen", "amgen.wd1.myworkdayjobs.com", "amgen", "Careers", search_text="Germany", applied_facets={"LocationCountry": ["dcc5b7608d8644b3a93716604e78e995"]}),
+    PhenomScraper("Genmab", "https://careers.genmab.com/global/en/search-results?keywords=Germany", "https://careers.genmab.com/global/en/job"),
+    SuccessFactorsScraper("Daiichi Sankyo", "careers.daiichisankyo.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="en_US"),
+    WorkdayScraper("BeOne", "beone.wd5.myworkdayjobs.com", "beone", "BeOne_Careers", search_text="Germany"),
+    SuccessFactorsScraper("Novo Nordisk", "careers.novonordisk.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="de_DE"),
+    SuccessFactorsScraper("Astellas", "careers.astellas.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="en_US"),
+    WorkdayScraper("Gilead", "gilead.wd1.myworkdayjobs.com", "gilead", "gileadcareers", search_text="Germany"),
+    PhenomScraper("UCB", "https://careers.ucb.com/global/en/search-results?keywords=Germany", "https://careers.ucb.com/global/en/job"),
+    SuccessFactorsScraper("BioNTech", "jobs.biontech.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="de_DE"),
+    WorkdayScraper("Biogen", "biibhr.wd3.myworkdayjobs.com", "biibhr", "external", search_text="Germany"),
+    SuccessFactorsScraper("Servier", "jobs.servier.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="de_DE"),
     EisaiScraper(),
+    WorkdayScraper("Vertex", "vrtx.wd501.myworkdayjobs.com", "vrtx", "Vertex_Careers", search_text="Germany"),
     GreenhouseScraper("Alnylam", "alnylampharmaceuticals"),
     JibeScraper("Incyte", "careers.incyte.com", location="Germany"),
-    SuccessFactorsScraper(
-        "Grünenthal",
-        "careers.grunenthal.com",
-        "/search/?q=&locationsearch=Germany",
-        location="Germany",
-        locale="de_DE"
-    ),
+    WorkdayScraper("CSL Behring", "csl.wd1.myworkdayjobs.com", "csl", "CSL_External", search_text="Germany"),
+    SuccessFactorsScraper("Grünenthal", "careers.grunenthal.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="de_DE"),
     SmartRecruitersScraper("Sobi", "sobi"),
-
-    # --- Weitere etablierte Pharma-/MedTech-Unternehmen (bundesweit, streng gefiltert) ---
-    SuccessFactorsScraper(
-        "MEDICE", 
-        "career.medice-health-family.com", 
-        "/search/?q=",
-        locale="de_DE"
-    ),
+    WorkdayScraper("Ipsen", "ipsen.wd103.myworkdayjobs.com", "ipsen", "Ipsen_Careers", search_text="Germany"),
+    SuccessFactorsScraper("LEO Pharma", "jobs.leo-pharma.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="de_DE"),
+    SuccessFactorsScraper("Recordati", "careers.recordati.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="en_US"),
+    WorkdayScraper("Insmed", "insmed.wd504.myworkdayjobs.com", "insmed", "EXTERNAL", search_text="Germany"),
+    GreenhouseScraper("Mirum", "mirumpharmaceuticals"),
+    GreenhouseScraper("BridgeBio", "bridgebio"),
+    WorkdayScraper("Pierre Fabre", "pierrefabre.wd3.myworkdayjobs.com", "pierrefabre", "External_Career_Site", search_text="Germany"),
+    WorkableScraper("Ascendis Pharma", "ascendis-pharma"),
+    SmartRecruitersScraper("Santen", "Santen"),
+    WorkdayScraper("Moderna", "modernatx.wd1.myworkdayjobs.com", "modernatx", "M_tx", search_text="Germany"),
+    SuccessFactorsScraper("Idorsia", "careers.idorsia.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="en_US"),
+    PhenomScraper("Organon", "https://jobs.organon.com/us/en/search-results?keywords=Germany", "https://jobs.organon.com/us/en/job"),
+    WorkdayScraper("PTC Therapeutics", "ptcbio.wd5.myworkdayjobs.com", "ptcbio", "PTC_Careers", search_text="Germany"),
+    SuccessFactorsScraper("Pharming", "careers.pharming.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="en_US"),
+    JazzHRScraper("Rhythm Pharmaceuticals", "rhythmpharmaceuticals"),
+    WorkdayScraper("Sandoz", "sandoz.wd103.myworkdayjobs.com", "sandoz", "Sandoz_Careers", search_text="Germany"),
+    SuccessFactorsScraper("STADA", "jobs.stada.com", "/search/?q=&locationsearch=Deutschland", location="Deutschland", locale="de_DE"),
+    TeamtailorRssScraper("ALK-Abelló", "https://careers.alk.net/jobs.rss"),
+    WorkdayScraper("Jazz Pharmaceuticals", "vhr-jazz.wd1.myworkdayjobs.com", "vhr-jazz", "JazzPharmaceuticals", search_text="Germany"),
+    SoftgardenScraper("Merz", "merz"),
+    SuccessFactorsScraper("Octapharma", "careers.octapharma.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="de_DE"),
+    WorkdayScraper("Galderma", "galderma.wd3.myworkdayjobs.com", "galderma", "External", search_text="Germany"),
+    TeamtailorRssScraper("Theramex", "https://careers.theramex.com/jobs.rss"),
+    AvatureScraper("Inizio Engage", "https://engagecareers.inizioengage.com/de_DE/careers/SearchJobs"),
+    WorkdayScraper("Viatris", "viatris.wd5.myworkdayjobs.com", "viatris", "External", search_text="Germany"),
+    SuccessFactorsScraper("MEDICE", "career.medice-health-family.com", "/search/?q=", locale="de_DE"),
     # Chiesi bewusst entfernt (aktueller Arbeitgeber; zusätzlich über EXCLUDE_COMPANIES geschützt)
     KadeScraper(),
+    WorkdayScraper("Otsuka", "vhr-otsuka.wd1.myworkdayjobs.com", "vhr-otsuka", "External", search_text="Germany"),
     TevaScraper(),
     AenovaScraper(),
-    SuccessFactorsScraper(
-        "B. Braun",
-        "jobs.bbraun.com",
-        "/search/?q=&facetFilters=%7B%22cust_country%22%3A%5B%22Deutschland%22%5D%7D",
-        {"cust_country": ["Deutschland"]},
-        locale="de_DE"
-    ),
+    WorkdayScraper("Almirall", "almirall.wd3.myworkdayjobs.com", "almirall", "External", search_text="Germany"),
+    SuccessFactorsScraper("B. Braun", "jobs.bbraun.com", "/search/?q=&facetFilters=%7B%22cust_country%22%3A%5B%22Deutschland%22%5D%7D", {"cust_country": ["Deutschland"]}, locale="de_DE"),
     BerlinChemieScraper(),
-    SuccessFactorsScraper(
-        "NextPharma",
-        "careers.nextpharma.com",
-        "/search/?q=&locationsearch=Germany",
-        location="Germany",
-        locale="de_DE"
-    ),
-    AristoScraper()
+    WorkdayScraper("IQVIA", "iqvia.wd1.myworkdayjobs.com", "iqvia", "IQVIA", search_text="Germany"),
+    SuccessFactorsScraper("NextPharma", "careers.nextpharma.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="de_DE"),
+    WorkdayScraper("Ferring", "ferring.wd3.myworkdayjobs.com", "ferring", "Ferring", search_text="Germany"),
+    AristoScraper(),
+    WorkdayScraper("Amplity Health", "amplity.wd1.myworkdayjobs.com", "amplity", "AmplityHealth", search_text="Germany"),
+    WorkdayScraper("Mundipharma", "mundipharma.wd3.myworkdayjobs.com", "mundipharma", "External", search_text="Germany"),
 ]
 def send_combined_email_alert(grouped_jobs):
     """
@@ -2274,8 +2592,9 @@ def main():
     from requests.adapters import HTTPAdapter
     retries = Retry(
         total=3,
-        backoff_factor=1.5,
+        backoff_factor=2.0,
         status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=frozenset(["HEAD", "GET", "POST", "OPTIONS"]),
         respect_retry_after_header=True
     )
     
