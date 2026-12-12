@@ -3,6 +3,7 @@ import re
 import sys
 import time
 import html
+import argparse
 import smtplib
 import ssl
 import base64
@@ -35,9 +36,12 @@ SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
 FROM_EMAIL = os.environ.get("FROM_EMAIL", SMTP_USERNAME)
 TO_EMAIL = os.environ.get("TO_EMAIL", "")
 
-# Job Filter Configuration
+# Job Filter & Report Mode Configuration
 DAYS_WINDOW = int(os.environ.get("DAYS_WINDOW", 3))
+REPORT_MODE = os.environ.get("REPORT_MODE", "auto").strip().lower()
+WEEKLY_DIGEST_WEEKDAY = os.environ.get("WEEKLY_DIGEST_WEEKDAY", "6").strip().lower()
 TEST_RUN = os.environ.get("TEST_RUN", "false").lower() == "true"
+DRY_RUN = os.environ.get("DRY_RUN", "false").lower() == "true"
 SEND_EMPTY_REPORTS = os.environ.get("SEND_EMPTY_REPORTS", "false").lower() == "true"
 ENABLE_ROLE_FILTER = os.environ.get("ENABLE_ROLE_FILTER", "true").lower() == "true"
 INCLUDE_UNDATED_JOBS = os.environ.get("INCLUDE_UNDATED_JOBS", "false").lower() == "true"
@@ -46,6 +50,47 @@ EXCLUDE_COMPANIES = {
     for c in os.environ.get("EXCLUDE_COMPANIES", "Chiesi").split(",")
     if c.strip()
 }
+
+WEEKDAY_MAP = {
+    "0": 0, "mon": 0, "monday": 0, "mo": 0, "montag": 0,
+    "1": 1, "tue": 1, "tuesday": 1, "di": 1, "dienstag": 1,
+    "2": 2, "wed": 2, "wednesday": 2, "mi": 2, "mittwoch": 2,
+    "3": 3, "thu": 3, "thursday": 3, "do": 3, "donnerstag": 3,
+    "4": 4, "fri": 4, "friday": 4, "fr": 4, "freitag": 4,
+    "5": 5, "sat": 5, "saturday": 5, "sa": 5, "samstag": 5,
+    "6": 6, "sun": 6, "sunday": 6, "so": 6, "sonntag": 6,
+}
+
+
+def parse_weekday(value, default=6):
+    """Parses weekday setting (0=Monday .. 6=Sunday, or German/English name)."""
+    if value is None:
+        return default
+    key = str(value).strip().lower()
+    return WEEKDAY_MAP.get(key, default)
+
+
+def resolve_report_mode(mode_setting=None, today=None, digest_weekday_setting=None):
+    """
+    Resolves effective report mode ('new' or 'all'):
+    - 'all' / 'weekly' / 'digest' / 'full' -> 'all' (all currently open matching jobs)
+    - 'new' / 'delta' / 'recent' -> 'new' (only new jobs within DAYS_WINDOW)
+    - 'auto' (default) -> 'all' on WEEKLY_DIGEST_WEEKDAY (Sunday=6), else 'new'
+    """
+    raw = (mode_setting if mode_setting is not None else REPORT_MODE) or "auto"
+    norm = str(raw).strip().lower()
+    if norm in ("all", "weekly", "digest", "full"):
+        return "all"
+    if norm in ("new", "delta", "recent"):
+        return "new"
+    if norm not in ("auto", ""):
+        print(f"Warning: Unknown REPORT_MODE '{raw}', falling back to 'auto'.")
+    ref_day = today or date.today()
+    digest_day = parse_weekday(
+        digest_weekday_setting if digest_weekday_setting is not None else WEEKLY_DIGEST_WEEKDAY,
+        default=6,
+    )
+    return "all" if ref_day.weekday() == digest_day else "new"
 
 # Compact high-yield search keywords for targeted ATS queries
 PROFILE_SEARCH_QUERIES = ("Medical", "MSL", "Patient", "Affairs", "Policy")
@@ -424,7 +469,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Karriere-Ticker: Neue Stellenangebote</title>
+    <title>{% if is_weekly_digest %}Sonntags-Übersicht: Alle offenen passenden Stellen{% else %}Karriere-Ticker: Neue Stellenangebote{% endif %}</title>
     <style>
         body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
@@ -447,7 +492,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
             padding: 36px 24px;
             text-align: center;
-            border-bottom: 4px solid #EE9D26;
+            border-bottom: 4px solid {% if is_weekly_digest %}#0284c7{% else %}#EE9D26{% endif %};
         }
         .header h1 {
             color: #ffffff;
@@ -463,7 +508,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
         .badge {
             display: inline-block;
-            background-color: #EE9D26;
+            background-color: {% if is_weekly_digest %}#0284c7{% else %}#EE9D26{% endif %};
             color: #ffffff;
             font-size: 13px;
             font-weight: 700;
@@ -480,6 +525,22 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             line-height: 1.6;
             color: #475569;
             margin-bottom: 24px;
+        }
+        .summary-box {
+            background-color: #f0f9ff;
+            border: 1px solid #bae6fd;
+            border-radius: 12px;
+            padding: 16px 18px;
+            margin-bottom: 24px;
+            font-size: 13px;
+            line-height: 1.8;
+            color: #0f172a;
+        }
+        .summary-title {
+            font-weight: 700;
+            font-size: 14px;
+            margin: 0 0 8px 0;
+            color: #0369a1;
         }
         .company-section {
             margin-top: 32px;
@@ -527,6 +588,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             color: #ef4444;
             font-weight: 600;
         }
+        .meta-new {
+            background-color: #fef3c7;
+            color: #b45309;
+            font-weight: 700;
+        }
         .meta-category {
             background-color: #dbeafe;
             color: #1e40af;
@@ -570,19 +636,53 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <body>
     <div class="container">
         <div class="header">
+            {% if is_weekly_digest %}
+            <h1>Sonntags-Übersicht 📋</h1>
+            <p>Alle offenen Stellen · MSL · Patient Advocacy · Medical &amp; Public Affairs (Deutschland)</p>
+            <div class="badge">{{ total_jobs }} offene Stelle(n) bei {{ company_count }} Firmen</div>
+            {% else %}
             <h1>Karriere-Ticker 🚀</h1>
             <p>MSL · Patient Advocacy · Medical &amp; Public Affairs (Deutschland)</p>
             <div class="badge">{{ total_jobs }} neue Stelle(n) gefunden</div>
+            {% endif %}
         </div>
         <div class="content">
             <p class="intro">Hallo,</p>
             <p class="intro">
-                {% if grouped_jobs %}
-                unser Job-Bot hat neue passende Stellenangebote in den letzten <strong>{{ days_window }} Tagen</strong> identifiziert:
+                {% if is_weekly_digest %}
+                    {% if grouped_jobs %}
+                    hier ist deine komplette Wochenübersicht (Stand: <strong>{{ report_date }}</strong>) mit allen aktuell offenen passenden Stellenangeboten bei unseren <strong>{{ monitored_companies }}</strong> überwachten Pharma- &amp; Biotech-Firmen:
+                    {% else %}
+                    aktuell wurden bei unseren <strong>{{ monitored_companies }}</strong> überwachten Firmen keine offenen Stellenangebote gefunden, die deinen Kriterien entsprechen.
+                    {% endif %}
                 {% else %}
-                es wurden in den letzten <strong>{{ days_window }} Tagen</strong> keine neuen Stellenangebote veröffentlicht, die deinen Kriterien entsprechen.
+                    {% if grouped_jobs %}
+                    unser Job-Bot hat neue passende Stellenangebote in den letzten <strong>{{ days_window }} Tagen</strong> identifiziert:
+                    {% else %}
+                    es wurden in den letzten <strong>{{ days_window }} Tagen</strong> keine neuen Stellenangebote veröffentlicht, die deinen Kriterien entsprechen.
+                    {% endif %}
                 {% endif %}
             </p>
+
+            {% if is_weekly_digest and grouped_jobs %}
+            <div class="summary-box">
+                <div class="summary-title">📊 Auf einen Blick</div>
+                <div>
+                    {% for cat_label, cat_count in category_counts %}
+                    <span class="meta-tag meta-category">{{ cat_label }}: {{ cat_count }}</span>
+                    {% endfor %}
+                    {% if remote_count %}
+                    <span class="meta-tag meta-remote">🏠 Remote / Home-Office: {{ remote_count }}</span>
+                    {% endif %}
+                    {% if field_count %}
+                    <span class="meta-tag meta-remote">🚗 Field / Regional: {{ field_count }}</span>
+                    {% endif %}
+                    {% if recent_count %}
+                    <span class="meta-tag meta-new">✨ Neu (letzte 7 Tage): {{ recent_count }}</span>
+                    {% endif %}
+                </div>
+            </div>
+            {% endif %}
             
             {% for company, jobs in grouped_jobs.items() %}
             {% if jobs %}
@@ -592,6 +692,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <div class="job-card" style="border-left: 4px solid {{ company_colors.get(company, '#0f172a') }};">
                     <h3 class="job-title" style="color: {{ company_colors.get(company, '#0f172a') }};">{{ job.title }}</h3>
                     <div class="job-meta">
+                        {% if is_weekly_digest and job.is_recent %}
+                        <span class="meta-tag meta-new">✨ Neu</span>
+                        {% endif %}
                         {% if job.category %}
                         <span class="meta-tag meta-category">{{ job.category }}</span>
                         {% endif %}
@@ -602,7 +705,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         {% if job.level and job.level != company %}
                         <span class="meta-tag">💼 {{ job.level }}</span>
                         {% endif %}
+                        {% if is_weekly_digest %}
+                        <span class="meta-tag">📅 Veröffentlicht: {{ job.start_date or 'Unbekannt' }}</span>
+                        {% else %}
                         <span class="meta-tag meta-date">📅 Veröffentlicht: {{ job.start_date or 'Unbekannt' }}</span>
+                        {% endif %}
                     </div>
                     <div class="btn-wrapper">
                         <a href="{{ job.url }}" class="btn" style="background-color: {{ company_colors.get(company, '#0f172a') }};" target="_blank">Stellenanzeige ansehen &rarr;</a>
@@ -2508,35 +2615,85 @@ SCRAPERS = [
     WorkdayScraper("Amplity Health", "amplity.wd1.myworkdayjobs.com", "amplity", "AmplityHealth", search_text="Germany"),
     WorkdayScraper("Mundipharma", "mundipharma.wd3.myworkdayjobs.com", "mundipharma", "External", search_text="Germany"),
 ]
-def send_combined_email_alert(grouped_jobs):
+def send_combined_email_alert(grouped_jobs, report_mode="new", dry_run=False, preview_html_path=None):
     """
     Renders the premium HTML template and sends the alert email.
+    Supports both 'new' (Tue/Thu new postings) and 'all' (Sunday full open-jobs overview).
     """
-    if not all([SMTP_SERVER, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, TO_EMAIL]):
-        print("Error: SMTP configuration is incomplete. Check environment variables!")
-        sys.exit(1)
-        
+    is_weekly_digest = (report_mode == "all")
     total_jobs = sum(len(jobs) for jobs in grouped_jobs.values())
-        
+    company_count = sum(1 for jobs in grouped_jobs.values() if jobs)
+    monitored_companies = sum(1 for s in SCRAPERS if s.company_name.lower() not in EXCLUDE_COMPANIES)
+    report_date = date.today().strftime("%d.%m.%Y")
+
+    # Summary statistics for the Sunday overview
+    cat_counter = {}
+    remote_count = 0
+    field_count = 0
+    recent_count = 0
+    for jobs in grouped_jobs.values():
+        for job in jobs:
+            cat = job.get("category")
+            if cat:
+                cat_counter[cat] = cat_counter.get(cat, 0) + 1
+            if job.get("remote_rank") == 0:
+                remote_count += 1
+            elif job.get("remote_rank") == 1:
+                field_count += 1
+            if job.get("is_recent"):
+                recent_count += 1
+
+    category_order = [cat_label for _, cat_label, _, _ in ROLE_CATEGORIES]
+    category_counts = [(lbl, cat_counter[lbl]) for lbl in category_order if lbl in cat_counter]
+    for lbl, cnt in cat_counter.items():
+        if lbl not in category_order:
+            category_counts.append((lbl, cnt))
+
     env = Environment(autoescape=select_autoescape(["html", "xml"]))
     template = env.from_string(HTML_TEMPLATE)
-    
+
     html_content = template.render(
         grouped_jobs=grouped_jobs,
         total_jobs=total_jobs,
+        company_count=company_count,
+        monitored_companies=monitored_companies,
+        report_date=report_date,
         days_window=DAYS_WINDOW,
-        company_colors=COMPANY_COLORS
+        company_colors=COMPANY_COLORS,
+        is_weekly_digest=is_weekly_digest,
+        category_counts=category_counts,
+        remote_count=remote_count,
+        field_count=field_count,
+        recent_count=recent_count,
     )
-    
+
+    if preview_html_path:
+        with open(preview_html_path, "w", encoding="utf-8") as f:
+            f.write(html_content)
+        print(f"Saved HTML email preview to {preview_html_path}")
+
     # Text fallback compilation
-    text_content = f"Karriere-Ticker 🚀 (MSL · Patient Advocacy · Medical & Public Affairs)\n\nHallo,\n\nes wurden {total_jobs} neue passende Stellenangebote in den letzten {DAYS_WINDOW} Tagen gefunden:\n\n"
-    
+    if is_weekly_digest:
+        text_content = (
+            f"Sonntags-Übersicht 📋 (Alle offenen Stellen · MSL · Patient Advocacy · Medical & Public Affairs)\n\n"
+            f"Hallo,\n\n"
+            f"hier ist deine komplette Wochenübersicht (Stand: {report_date}) mit aktuell {total_jobs} offenen passenden Stellen bei {company_count} von {monitored_companies} überwachten Firmen:\n\n"
+        )
+    else:
+        text_content = (
+            f"Karriere-Ticker 🚀 (MSL · Patient Advocacy · Medical & Public Affairs)\n\n"
+            f"Hallo,\n\n"
+            f"es wurden {total_jobs} neue passende Stellenangebote in den letzten {DAYS_WINDOW} Tagen gefunden:\n\n"
+        )
+
     for company, jobs in grouped_jobs.items():
         if jobs:
-            text_content += f"--- {company} ({len(jobs)} neue Stelle/n) ---\n"
+            noun = "offene Stelle/n" if is_weekly_digest else "neue Stelle/n"
+            text_content += f"--- {company} ({len(jobs)} {noun}) ---\n"
             for idx, job in enumerate(jobs, 1):
+                new_prefix = "[NEU] " if (is_weekly_digest and job.get("is_recent")) else ""
                 cat_prefix = f"[{job['category']}] " if job.get("category") else ""
-                text_content += f"{idx}. {cat_prefix}{job['title']}\n"
+                text_content += f"{idx}. {new_prefix}{cat_prefix}{job['title']}\n"
                 text_content += f"   📍 {job['location']}"
                 if job.get('work_mode'):
                     text_content += f" | {job['work_mode']}"
@@ -2544,22 +2701,38 @@ def send_combined_email_alert(grouped_jobs):
                     text_content += f" | 💼 {job['level']}"
                 text_content += f"\n   📅 Veröffentlicht: {job.get('start_date') or 'Unbekannt'}\n"
                 text_content += f"   🔗 Link: {job['url']}\n\n"
-                
+
     text_content += "Dein Karriere-Job-Bot"
- 
-    msg = EmailMessage()
+
     subject_prefix = "[TEST] " if TEST_RUN else ""
-    if total_jobs > 0:
-        msg["Subject"] = f"{subject_prefix}Karriere-Ticker: {total_jobs} neue MSL/Advocacy-Stellen gefunden! 🎯"
+    if is_weekly_digest:
+        if total_jobs > 0:
+            subject = f"{subject_prefix}Sonntags-Übersicht: {total_jobs} offene MSL/Advocacy-Stellen bei {company_count} Firmen 📋"
+        else:
+            subject = f"{subject_prefix}Sonntags-Übersicht: Aktuell keine passenden offenen Stellen gefunden"
     else:
-        msg["Subject"] = f"{subject_prefix}Job-Ticker: Keine neuen Stellen in den letzten {DAYS_WINDOW} Tagen"
-        
+        if total_jobs > 0:
+            subject = f"{subject_prefix}Karriere-Ticker: {total_jobs} neue MSL/Advocacy-Stellen gefunden! 🎯"
+        else:
+            subject = f"{subject_prefix}Job-Ticker: Keine neuen Stellen in den letzten {DAYS_WINDOW} Tagen"
+
+    if dry_run:
+        print(f"[DRY_RUN] Skipping SMTP send. Subject: {subject}")
+        print(f"[DRY_RUN] HTML size: {len(html_content.encode('utf-8'))} bytes, jobs: {total_jobs}, companies: {company_count}")
+        return
+
+    if not all([SMTP_SERVER, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, TO_EMAIL]):
+        print("Error: SMTP configuration is incomplete. Check environment variables!")
+        sys.exit(1)
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
     msg["From"] = FROM_EMAIL
     msg["To"] = TO_EMAIL
-    
+
     msg.set_content(text_content)
     msg.add_alternative(html_content, subtype="html")
-    
+
     try:
         print(f"Connecting to SMTP server {SMTP_SERVER}:{SMTP_PORT}...")
         server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT)
@@ -2579,12 +2752,42 @@ def send_combined_email_alert(grouped_jobs):
 
 # --- MAIN EXECUTION ---
 
-def main():
+def parse_cli_args(argv=None):
+    parser = argparse.ArgumentParser(description="Pharma Job Bot (MSL & Patient Advocacy)")
+    parser.add_argument(
+        "--mode",
+        choices=["auto", "new", "all", "weekly", "digest", "full"],
+        default=None,
+        help="Report mode override (auto=Sunday all open / other days new only)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Scrape and render email without sending via SMTP",
+    )
+    parser.add_argument(
+        "--preview-html",
+        default=None,
+        help="Optional output path to save rendered HTML email preview",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_cli_args(argv)
+    today = date.today()
+    mode_setting = args.mode if args.mode is not None else REPORT_MODE
+    effective_mode = resolve_report_mode(mode_setting, today=today, digest_weekday_setting=WEEKLY_DIGEST_WEEKDAY)
+    is_weekly_digest = (effective_mode == "all")
+    dry_run = DRY_RUN or args.dry_run
+
     print(f"--- Combined Job Bot execution started at {datetime.now()} ---")
     print(
-        f"Settings: DAYS_WINDOW={DAYS_WINDOW}, TEST_RUN={TEST_RUN}, "
-        f"SEND_EMPTY_REPORTS={SEND_EMPTY_REPORTS}, ENABLE_ROLE_FILTER={ENABLE_ROLE_FILTER}, "
-        f"EXCLUDE_COMPANIES={sorted(EXCLUDE_COMPANIES)}"
+        f"Settings: REPORT_MODE={mode_setting} -> effective={effective_mode}, "
+        f"WEEKLY_DIGEST_WEEKDAY={WEEKLY_DIGEST_WEEKDAY}, DAYS_WINDOW={DAYS_WINDOW}, "
+        f"TEST_RUN={TEST_RUN}, DRY_RUN={dry_run}, SEND_EMPTY_REPORTS={SEND_EMPTY_REPORTS}, "
+        f"ENABLE_ROLE_FILTER={ENABLE_ROLE_FILTER}, EXCLUDE_COMPANIES={sorted(EXCLUDE_COMPANIES)}"
     )
     
     # Apply automatic retries for HTTP calls (including polite 429 Retry-After handling)
@@ -2609,8 +2812,7 @@ def main():
         })
         
         grouped_jobs = {}
-        total_new_jobs = 0
-        today = date.today()
+        total_matched_jobs = 0
         
         for scraper in SCRAPERS:
             if scraper.company_name.lower() in EXCLUDE_COMPANIES:
@@ -2621,7 +2823,7 @@ def main():
             try:
                 all_jobs = scraper.fetch_jobs(session)
                 
-                new_company_jobs = []
+                company_matched_jobs = []
                 seen_urls = set()
                 filtered_out_role = 0
                 filtered_out_loc = 0
@@ -2660,53 +2862,77 @@ def main():
                     job["work_mode"] = work_mode_label
                     job["remote_rank"] = remote_rank
 
-                    # 4. Date check (no fabricated 'today' fallback)
+                    # 4. Date check (bypassed in weekly digest 'all' mode to include every open matching position)
                     pub_date = parse_date(job.get("start_date"))
                     job["_pub_date_ord"] = pub_date.toordinal() if pub_date else 0
-                    
-                    if TEST_RUN:
+                    job["is_recent"] = False
+
+                    if is_weekly_digest:
+                        if pub_date:
+                            delta = (today - pub_date).days
+                            job["start_date"] = pub_date.strftime("%d.%m.%Y")
+                            job["is_recent"] = -1 <= delta <= 7
+                        else:
+                            job["start_date"] = "Unbekannt"
+                        company_matched_jobs.append(job)
+                        mode_tag = f" | {work_mode_label}" if work_mode_label else ""
+                        print(f"  Open match: [{job.get('category')}] {job['title']}{mode_tag} ({job['start_date']})")
+                    elif TEST_RUN:
                         if pub_date:
                             job["start_date"] = pub_date.strftime("%d.%m.%Y")
-                        new_company_jobs.append(job)
+                        else:
+                            job["start_date"] = "Unbekannt"
+                        company_matched_jobs.append(job)
                     elif pub_date:
                         delta = (today - pub_date).days
                         if 0 <= delta <= DAYS_WINDOW:
                             job["start_date"] = pub_date.strftime("%d.%m.%Y")
-                            new_company_jobs.append(job)
+                            company_matched_jobs.append(job)
                             mode_tag = f" | {work_mode_label}" if work_mode_label else ""
                             print(f"  Match: [{job.get('category')}] {job['title']}{mode_tag} (posted {delta}d ago, {job['start_date']})")
                     elif INCLUDE_UNDATED_JOBS:
                         job["start_date"] = "Unbekannt"
-                        new_company_jobs.append(job)
+                        company_matched_jobs.append(job)
                     else:
                         print(f"  Info: Skipping matched job '{job['title']}' due to missing/unparseable date '{job.get('start_date')}'")
 
                 if filtered_out_role or filtered_out_loc:
                     print(f"  Filtered out: {filtered_out_role} off-profile, {filtered_out_loc} non-Germany")
 
-                if new_company_jobs:
+                if company_matched_jobs:
                     # Prioritize Remote/Home-Office -> Field/Regional -> Category (MSL/Advocacy first) -> Newest date
-                    new_company_jobs.sort(
+                    company_matched_jobs.sort(
                         key=lambda j: (j.get("remote_rank", 2), j.get("category_priority", 99), -j.get("_pub_date_ord", 0))
                     )
-                    grouped_jobs[scraper.company_name] = new_company_jobs
-                    total_new_jobs += len(new_company_jobs)
+                    grouped_jobs[scraper.company_name] = company_matched_jobs
+                    total_matched_jobs += len(company_matched_jobs)
                     
             except Exception as e:
                 print(f"Error executing scraper for {scraper.company_name}: {e}")
                 
-        print(f"Scraping complete. Total new jobs: {total_new_jobs}")
+        job_label = "open matching jobs" if is_weekly_digest else "new jobs"
+        print(f"Scraping complete. Total {job_label}: {total_matched_jobs}")
         for company, jobs in grouped_jobs.items():
-            print(f"  - {company}: {len(jobs)} new jobs")
+            print(f"  - {company}: {len(jobs)} {job_label}")
             
-        if total_new_jobs > 0:
-            print(f"Sending email notification with {total_new_jobs} jobs...")
-            send_combined_email_alert(grouped_jobs)
+        if total_matched_jobs > 0:
+            print(f"Sending {effective_mode} email notification with {total_matched_jobs} jobs...")
+            send_combined_email_alert(
+                grouped_jobs,
+                report_mode=effective_mode,
+                dry_run=dry_run,
+                preview_html_path=args.preview_html,
+            )
         elif SEND_EMPTY_REPORTS:
-            print("No new jobs found, but SEND_EMPTY_REPORTS is true. Sending report email...")
-            send_combined_email_alert({})
+            print(f"No {job_label} found, but SEND_EMPTY_REPORTS is true. Sending report email...")
+            send_combined_email_alert(
+                {},
+                report_mode=effective_mode,
+                dry_run=dry_run,
+                preview_html_path=args.preview_html,
+            )
         else:
-            print("No new jobs found. Skipping email report.")
+            print(f"No {job_label} found. Skipping email report.")
             
     print("--- Combined Job Bot execution completed successfully ---")
 
