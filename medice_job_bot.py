@@ -1,12 +1,15 @@
 import os
 import re
 import sys
+import time
+import html
 import smtplib
 import ssl
 import base64
 import json
 from datetime import datetime, date, timedelta
 from email.message import EmailMessage
+from urllib.parse import quote_plus, urlencode, urlsplit, urlunsplit, parse_qsl
 import requests
 from bs4 import BeautifulSoup
 from jinja2 import Environment, select_autoescape
@@ -35,6 +38,294 @@ TO_EMAIL = os.environ.get("TO_EMAIL", "")
 DAYS_WINDOW = int(os.environ.get("DAYS_WINDOW", 3))
 TEST_RUN = os.environ.get("TEST_RUN", "false").lower() == "true"
 SEND_EMPTY_REPORTS = os.environ.get("SEND_EMPTY_REPORTS", "false").lower() == "true"
+ENABLE_ROLE_FILTER = os.environ.get("ENABLE_ROLE_FILTER", "true").lower() == "true"
+INCLUDE_UNDATED_JOBS = os.environ.get("INCLUDE_UNDATED_JOBS", "false").lower() == "true"
+EXCLUDE_COMPANIES = {
+    c.strip().lower()
+    for c in os.environ.get("EXCLUDE_COMPANIES", "Chiesi").split(",")
+    if c.strip()
+}
+
+# Compact high-yield search keywords for targeted ATS queries
+PROFILE_SEARCH_QUERIES = ("Medical", "MSL", "Patient", "Affairs", "Policy")
+
+# --- ROLE & LOCATION PROFILE MATCHING ---
+# Tailored for: Senior/National Patient Advocacy (10+ yrs Pharma) + MSL certification
+ROLE_CATEGORIES = [
+    (
+        "msl",
+        "🎯 MSL / Field Medical",
+        0,
+        [
+            re.compile(r"\bmedical\s+science\s+liaison(?:\s+manager)?\b", re.I),
+            re.compile(r"\bmslm?\b", re.I),
+            re.compile(r"\bfield\s+medical\b", re.I),
+            re.compile(r"\bmedical\s+liaison\b", re.I),
+            re.compile(r"\bscientific\s+liaison\b", re.I),
+            re.compile(r"\bfield\s+scientific\s+(?:advisor|manager|liaison)\b", re.I),
+            re.compile(r"\bmedical\s+field\b", re.I),
+        ],
+    ),
+    (
+        "patient_advocacy",
+        "🤝 Patient Advocacy",
+        1,
+        [
+            re.compile(r"\bpatient\s+advocacy\b", re.I),
+            re.compile(r"\bpatient\s+engagement\b", re.I),
+            re.compile(r"\bpatient\s+affairs\b", re.I),
+            re.compile(r"\bpatient\s+relations\b", re.I),
+            re.compile(r"\bpatient\s+partnerships?\b", re.I),
+            re.compile(r"\bpatient\s+centricity\b", re.I),
+            re.compile(r"\bpatient\s+experience\b", re.I),
+            re.compile(r"\bpatient\s+empowerment\b", re.I),
+            re.compile(r"\bpatient\s+community\b", re.I),
+            re.compile(r"\bpatient\s+access\b", re.I),
+            re.compile(r"\bpatientenorganisation(?:en)?\b", re.I),
+            re.compile(r"\bpatientenvertretung(?:en)?\b", re.I),
+            re.compile(r"\bpatientenbelange\b", re.I),
+        ],
+    ),
+    (
+        "medical_affairs",
+        "🔬 Medical Affairs",
+        2,
+        [
+            re.compile(r"\bmedical\s+affairs\b", re.I),
+            re.compile(r"\bmedical\s+advisor\b", re.I),
+            re.compile(r"\bscientific\s+advisor\b", re.I),
+            re.compile(r"\bmedical\s+manager\b", re.I),
+            re.compile(r"\bmedical\s+scientific\s+manager\b", re.I),
+            re.compile(r"\bmedical\s+lead\b", re.I),
+            re.compile(r"\bmedical\s+head\b", re.I),
+            re.compile(r"\bcountry\s+medical\s+(?:head|director|lead|manager)\b", re.I),
+            re.compile(r"\bhead\s+of\s+medical\b", re.I),
+            re.compile(r"\bdirector\s+medical\b", re.I),
+            re.compile(r"\bmedical\s+director\b", re.I),
+            re.compile(r"\bmedical\s+strategy\b", re.I),
+            re.compile(r"\bmedical\s+education\b", re.I),
+            re.compile(r"\bmedical\s+excellence\b", re.I),
+            re.compile(r"\bmedical\s+communications?\b", re.I),
+            re.compile(r"\bscientific\s+communications?\b", re.I),
+        ],
+    ),
+    (
+        "public_affairs",
+        "🏛️ Public Affairs & Policy",
+        3,
+        [
+            re.compile(r"\bpublic\s+affairs\b", re.I),
+            re.compile(r"\bhealth(?:care)?\s+policy\b", re.I),
+            re.compile(r"\bpolicy\s+affairs\b", re.I),
+            re.compile(r"\bgovernment(?:al)?\s+affairs\b", re.I),
+            re.compile(r"\bexternal\s+affairs\b", re.I),
+            re.compile(r"\bcorporate\s+affairs\b", re.I),
+            re.compile(r"\bhealthcare\s+stakeholder\b", re.I),
+            re.compile(r"\bstakeholder\s+(?:relations|engagement|affairs)\b", re.I),
+            re.compile(r"\bgesundheitspolitik\b", re.I),
+            re.compile(r"\bgesundheitspolitische\w*\b", re.I),
+        ],
+    ),
+]
+
+# Negative exclusions: student/entry-level, IT/SAP, production, safety/coding/writing, pure sales
+NEGATIVE_TITLE_PATTERNS = [
+    # Entry-level / Students (10+ years experience profile)
+    re.compile(r"\bwerkstudent(?:in|en)?\b", re.I),
+    re.compile(r"\bworking\s+student\b", re.I),
+    re.compile(r"\bstudent(?:in|en|ische\w*)?\b", re.I),
+    re.compile(r"\bpraktik(?:um|ant(?:in)?)\b", re.I),
+    re.compile(r"\bintern(?:ship)?\b", re.I),
+    re.compile(r"\bausbildung(?:sstelle)?\b", re.I),
+    re.compile(r"\bazubi\b", re.I),
+    re.compile(r"\btrainee\b", re.I),
+    re.compile(r"\bduales?\s+studium\b", re.I),
+    re.compile(r"\b(?:bachelor|master|abschluss)arbeit\b", re.I),
+    re.compile(r"\bthesis\b", re.I),
+    re.compile(r"\bapprentice(?:ship)?\b", re.I),
+    re.compile(r"\brechtsreferendar\b", re.I),
+    re.compile(r"\bpharmazeut(?:in)?\s+im\s+praktikum\b", re.I),
+    # IT / SAP / Engineering
+    re.compile(r"\bsap\b", re.I),
+    re.compile(r"\bsoftware\b", re.I),
+    re.compile(r"\bdeveloper\b", re.I),
+    re.compile(r"\bentwickler\b", re.I),
+    re.compile(r"\bdevops\b", re.I),
+    re.compile(r"\bcloud\b", re.I),
+    re.compile(r"\bcyber\s?security\b", re.I),
+    re.compile(r"\bdata\s+engineer\b", re.I),
+    re.compile(r"\bit\s+(?:manager|architect|specialist|consultant|administrator|support|infrastructure|lead)\b", re.I),
+    re.compile(r"\bsystem\s+administrator\b", re.I),
+    re.compile(r"\berp\b", re.I),
+    re.compile(r"\b(?:it|cloud|software|solution|enterprise|data|domain|infrastructure)\s+architect\b", re.I),
+    # Production / Logistics / Finance / HR / Unrelated Clinical & Pure Sales
+    re.compile(r"\bproduktion\b", re.I),
+    re.compile(r"\bproduction\b", re.I),
+    re.compile(r"\bmanufacturing\b", re.I),
+    re.compile(r"\bwarehouse\b", re.I),
+    re.compile(r"\blager\b", re.I),
+    re.compile(r"\bsupply\s+chain\b", re.I),
+    re.compile(r"\btechniker\b", re.I),
+    re.compile(r"\btechnician\b", re.I),
+    re.compile(r"\boperator\b", re.I),
+    re.compile(r"\bmechatroniker\b", re.I),
+    re.compile(r"\belektroniker\b", re.I),
+    re.compile(r"\bfacility\b", re.I),
+    re.compile(r"\baccounting\b", re.I),
+    re.compile(r"\bbuchhaltung\b", re.I),
+    re.compile(r"\bbilanzbuchhalter\b", re.I),
+    re.compile(r"\bpayroll\b", re.I),
+    re.compile(r"\brecruiter\b", re.I),
+    re.compile(r"\btalent\s+acquisition\b", re.I),
+    re.compile(r"\bempfang\b", re.I),
+    re.compile(r"\breception\b", re.I),
+    re.compile(r"\bmedical\s+coding\b", re.I),
+    re.compile(r"\bmedical\s+writ(?:ing|er)\b", re.I),
+    re.compile(r"\bpatient\s+safety\b", re.I),
+    re.compile(r"\bpharmacovigilance\b", re.I),
+    re.compile(r"\bpharmakovigilanz\b", re.I),
+    re.compile(r"\bpharmareferent(?:in)?\b", re.I),
+    re.compile(r"\bsales\s+rep(?:resentative)?\b", re.I),
+    re.compile(r"\baußendienstmitarbeiter(?:in)?\b", re.I),
+    re.compile(r"\bstudy\s+nurse\b", re.I),
+    re.compile(r"\bpflegefachkraft\b", re.I),
+    re.compile(r"\bkrankenpfleger(?:in)?\b", re.I),
+    re.compile(r"\bpathologist\b", re.I),
+    re.compile(r"\bbiostatistician\b", re.I),
+    re.compile(r"\bmedical\s+device\s+engineer\b", re.I),
+]
+
+NEGATIVE_LEVEL_PATTERNS = [
+    re.compile(r"\b(?:werkstudent|working\s+student|praktik|intern(?:ship)?|ausbildung|azubi|student|apprentice)\b", re.I),
+]
+
+GERMANY_POSITIVE_PATTERN = re.compile(
+    r"\b(?:germany|deutschland|dach|deu|bundesweit|deutschlandweit|"
+    r"norddeutschland|süddeutschland|ostdeutschland|westdeutschland|"
+    r"nrw|nordrhein|bayern|bavaria|baden-württemberg|hessen|hesse|"
+    r"niedersachsen|sachsen|saxony|rheinland|saarland|schleswig|"
+    r"brandenburg|thüringen|mecklenburg|berlin|münchen|munich|"
+    r"hamburg|frankfurt|köln|cologne|düsseldorf|stuttgart|hannover|"
+    r"bremen|leipzig|dresden|nürnberg|nuremberg|mainz|mannheim|"
+    r"heidelberg|freiburg|karlsruhe|essen|dortmund|bochum|münster|"
+    r"bonn|wiesbaden|darmstadt|ingelheim|leverkusen|wuppertal|ulm|"
+    r"biberach|penzberg|grenzach|marburg|monheim|iserlohn|neuss|"
+    r"bad\s+homburg|alzey|schwabenheim|aachen|kiel|rostock|augsburg|"
+    r"kempten|osnabrück|oldenburg|trier|saarbrücken|bielefeld|erlangen|"
+    r"regensburg|würzburg|göttingen|kassel|braunschweig|magdeburg|"
+    r"halle|erfurt|jena|potsdam|lübeck|flensburg|koblenz|gießen|schwerin)\b",
+    re.I,
+)
+
+FOREIGN_LOCATION_PATTERN = re.compile(
+    r"(?:\b(?:united\s+states|u\.s\.a?\.|usa|united\s+kingdom|england|scotland|wales|"
+    r"switzerland|schweiz|suisse|zurich|zürich|basel|geneva|zug|france|paris|lyon|"
+    r"spain|madrid|barcelona|italy|milano|milan|rome|roma|netherlands|amsterdam|"
+    r"belgium|brussels|poland|warsaw|canada|toronto|india|bangalore|hyderabad|mumbai|"
+    r"china|shanghai|beijing|japan|tokyo|singapore|australia|sydney|melbourne|"
+    r"brazil|mexico|ireland|dublin|sweden|stockholm|denmark|copenhagen|norway|oslo|"
+    r"austria|österreich|vienna|wien|czech|prague|hungary|budapest|portugal|lisbon|"
+    r"israel|korea|taiwan|south\s+africa|argentina|colombia|chile|turkey|greece|finland)\b|"
+    r",\s*(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|"
+    r"MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC)\b)",
+    re.I,
+)
+
+REMOTE_PATTERN = re.compile(
+    r"\b(?:remote|home[\s-]?office|homeoffice|virtual|mobil(?:es)?\s+arbeiten|"
+    r"deutschlandweit|bundesweit|nationwide|work\s+from\s+home|wfh)\b",
+    re.I,
+)
+
+FIELD_PATTERN = re.compile(
+    r"\b(?:field[\s-]?based|field\s+medical|field\s+force|gebiet|außendienst|"
+    r"region\s+(?:nord|süd|ost|west|mitte|nord-?west|nord-?ost|süd-?west|süd-?ost)|"
+    r"regional(?:e|er|es)?)\b",
+    re.I,
+)
+
+
+def match_job_profile(title, level=None):
+    """
+    Checks whether a job title matches the target profile
+    (MSL, Patient Advocacy, Medical Affairs, Public Affairs & Policy)
+    while strictly excluding off-profile / junior / IT / production roles.
+    Returns dict with category metadata, or None if rejected.
+    """
+    if not title:
+        return None
+    title_clean = re.sub(r"\s+", " ", str(title)).strip()
+    if not title_clean:
+        return None
+
+    for neg in NEGATIVE_TITLE_PATTERNS:
+        if neg.search(title_clean):
+            return None
+
+    if level:
+        level_clean = str(level)
+        for neg in NEGATIVE_LEVEL_PATTERNS:
+            if neg.search(level_clean):
+                return None
+
+    for cat_key, cat_label, priority, patterns in ROLE_CATEGORIES:
+        for pat in patterns:
+            if pat.search(title_clean):
+                return {
+                    "category_key": cat_key,
+                    "category": cat_label,
+                    "category_priority": priority,
+                }
+    return None
+
+
+def is_germany_location(location, title=""):
+    """
+    Validates that a job is located in Germany / DACH / Field Germany
+    and rejects non-German international postings (e.g. US/UK/CH-only).
+    """
+    loc_str = str(location or "").strip()
+    title_str = str(title or "").strip()
+    combined = f"{loc_str} {title_str}"
+
+    # Explicitly mentions Germany / German city / German region / DACH -> accept
+    if GERMANY_POSITIVE_PATTERN.search(loc_str):
+        return True
+
+    # Location clearly specifies a foreign country/US state without Germany -> reject
+    if loc_str and FOREIGN_LOCATION_PATTERN.search(loc_str):
+        # Allow only if title explicitly specifies Germany/DACH
+        return bool(GERMANY_POSITIVE_PATTERN.search(title_str))
+
+    # If location is generic/empty (e.g. "Remote" or "Field based"), check title for foreign country
+    if FOREIGN_LOCATION_PATTERN.search(title_str) and not GERMANY_POSITIVE_PATTERN.search(title_str):
+        return False
+
+    # Otherwise allow (scraper already filtered for Germany)
+    return True
+
+
+def detect_work_mode(location, title=""):
+    """
+    Detects Remote / Home-Office or Field / Regional work modes so
+    remote-friendly postings can be badged and sorted to the top.
+    Returns (label_or_None, sort_rank): 0=Remote, 1=Field/Regional, 2=Other.
+    """
+    combined = f"{location or ''} {title or ''}"
+    if REMOTE_PATTERN.search(combined):
+        return ("🏠 Remote / Home-Office", 0)
+    if FIELD_PATTERN.search(combined):
+        return ("🚗 Field / Regional", 1)
+    return (None, 2)
+
+
+def add_query_param(url, key, value):
+    """Safely adds or replaces a single query parameter in a URL."""
+    parts = urlsplit(url)
+    params = dict(parse_qsl(parts.query, keep_blank_values=True))
+    params[key] = value
+    new_query = urlencode(params)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
 
 # Harmonies company color scheme for premium HTML email design
 COMPANY_COLORS = {
@@ -192,6 +483,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             color: #ef4444;
             font-weight: 600;
         }
+        .meta-category {
+            background-color: #dbeafe;
+            color: #1e40af;
+            font-weight: 600;
+        }
+        .meta-remote {
+            background-color: #dcfce7;
+            color: #166534;
+            font-weight: 600;
+        }
         .btn-wrapper {
             margin-top: 14px;
         }
@@ -226,7 +527,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="container">
         <div class="header">
             <h1>Karriere-Ticker 🚀</h1>
-            <p>Neue passende Stellenangebote im Check</p>
+            <p>MSL · Patient Advocacy · Medical &amp; Public Affairs (Deutschland)</p>
             <div class="badge">{{ total_jobs }} neue Stelle(n) gefunden</div>
         </div>
         <div class="content">
@@ -247,11 +548,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <div class="job-card" style="border-left: 4px solid {{ company_colors.get(company, '#0f172a') }};">
                     <h3 class="job-title" style="color: {{ company_colors.get(company, '#0f172a') }};">{{ job.title }}</h3>
                     <div class="job-meta">
+                        {% if job.category %}
+                        <span class="meta-tag meta-category">{{ job.category }}</span>
+                        {% endif %}
+                        {% if job.work_mode %}
+                        <span class="meta-tag meta-remote">{{ job.work_mode }}</span>
+                        {% endif %}
                         <span class="meta-tag">📍 {{ job.location }}</span>
-                        {% if job.level %}
+                        {% if job.level and job.level != company %}
                         <span class="meta-tag">💼 {{ job.level }}</span>
                         {% endif %}
-                        <span class="meta-tag meta-date">📅 Veröffentlicht: {{ job.start_date }}</span>
+                        <span class="meta-tag meta-date">📅 Veröffentlicht: {{ job.start_date or 'Unbekannt' }}</span>
                     </div>
                     <div class="btn-wrapper">
                         <a href="{{ job.url }}" class="btn" style="background-color: {{ company_colors.get(company, '#0f172a') }};" target="_blank">Stellenanzeige ansehen &rarr;</a>
@@ -417,10 +724,23 @@ class BaseScraper:
     def __init__(self, company_name, base_url):
         self.company_name = company_name
         self.base_url = base_url
-        self.max_detail_requests = 15  # Defensive design to prevent scraping infinite pages sequentially
+        self.max_detail_requests = 25  # Applied only after title pre-filtering
 
     def fetch_jobs(self, session):
         raise NotImplementedError("Each scraper must implement fetch_jobs")
+
+    def _pre_matches_profile(self, title, location="", level=None):
+        """
+        Fast pre-filter before expensive detail page requests.
+        When ENABLE_ROLE_FILTER is active, only matching Germany/DACH roles trigger detail fetches.
+        """
+        if not title:
+            return False
+        if not is_germany_location(location, title):
+            return False
+        if ENABLE_ROLE_FILTER:
+            return match_job_profile(title, level) is not None
+        return True
 
     def _fetch_page_and_match(self, session, url, regex, group_index=1, use_raw_html=False, headers=None):
         """
@@ -443,13 +763,20 @@ class BaseScraper:
         return None
 
 class SuccessFactorsScraper(BaseScraper):
-    def __init__(self, company_name, domain, search_path, payload_filters=None, locale=None, location=None):
+    def __init__(self, company_name, domain, search_path, payload_filters=None, locale=None, location=None, search_keywords=None):
         super().__init__(company_name, f"https://{domain}{search_path}")
         self.domain = domain
         self.search_path = search_path
-        self.payload_filters = payload_filters or {}
+        # Strip invalid "locationsearch" key from facetFilters (belongs in location param)
+        cleaned_filters = {}
+        for k, v in (payload_filters or {}).items():
+            if k == "locationsearch":
+                continue
+            cleaned_filters[k] = v if isinstance(v, list) else [v]
+        self.payload_filters = cleaned_filters
         self.locale = locale
         self.location = location
+        self.search_keywords = search_keywords if search_keywords is not None else PROFILE_SEARCH_QUERIES
 
     def fetch_jobs(self, session):
         search_url = self.base_url
@@ -463,6 +790,8 @@ class SuccessFactorsScraper(BaseScraper):
             if m_loc:
                 location_val = m_loc.group(1)
         location_val = location_val or ""
+
+        keywords_to_query = list(self.search_keywords) if (ENABLE_ROLE_FILTER and self.search_keywords) else [""]
 
         # Try API first
         try:
@@ -481,129 +810,148 @@ class SuccessFactorsScraper(BaseScraper):
                     "Origin": f"https://{self.domain}"
                 }
                 
-                payload = {
-                    "locale": locale,
-                    "pageNumber": 0,
-                    "sortBy": "",
-                    "keywords": "",
-                    "location": location_val,
-                    "facetFilters": self.payload_filters,
-                    "brand": "",
-                    "skills": [],
-                    "categoryId": 0
-                }
-                resp = session.post(api_url, headers=api_headers, json=payload, timeout=15)
-                if resp.status_code == 200:
+                jobs = []
+                seen_ids = set()
+                api_worked = False
+                for kw in keywords_to_query:
+                    payload = {
+                        "locale": locale,
+                        "pageNumber": 0,
+                        "sortBy": "",
+                        "keywords": kw,
+                        "location": location_val,
+                        "facetFilters": self.payload_filters,
+                        "brand": "",
+                        "skills": [],
+                        "categoryId": 0
+                    }
+                    resp = session.post(api_url, headers=api_headers, json=payload, timeout=15)
+                    if resp.status_code != 200:
+                        continue
+                    api_worked = True
                     data = resp.json()
                     raw_results = data.get("jobSearchResult", [])
-                    jobs = []
                     for item in raw_results:
                         res = item.get("response", {})
                         title = res.get("unifiedStandardTitle") or res.get("title")
                         url_title = res.get("urlTitle") or "job"
                         job_id = res.get("id")
-                        if title and job_id:
-                            location = res.get("jobLocationShort")
-                            if isinstance(location, list):
-                                location = ", ".join(location)
-                            location = location or "Deutschland"
-                            start_date = res.get("unifiedStandardStart")
-                            job_url = f"https://{self.domain}/job/{url_title}/{job_id}-{locale}"
+                        if not (title and job_id) or job_id in seen_ids:
+                            continue
+                        seen_ids.add(job_id)
+                        location = res.get("jobLocationShort")
+                        if isinstance(location, list):
+                            location = ", ".join(location)
+                        location = location or "Deutschland"
+                        start_date = res.get("unifiedStandardStart")
+                        job_url = f"https://{self.domain}/job/{url_title}/{job_id}-{locale}"
+                        
+                        level_info = None
+                        if "jobLevel" in res:
+                            levels = res["jobLevel"]
+                            level_info = ", ".join(levels) if isinstance(levels, list) else str(levels)
                             
-                            level_info = None
-                            if "jobLevel" in res:
-                                levels = res["jobLevel"]
-                                level_info = ", ".join(levels) if isinstance(levels, list) else str(levels)
-                                
-                            jobs.append({
-                                "title": title,
-                                "url": job_url,
-                                "location": location,
-                                "start_date": start_date or datetime.now().strftime("%d.%m.%y"),
-                                "level": level_info
-                            })
-                    if jobs:
-                        print(f"  [API] Found {len(jobs)} jobs")
-                        return jobs
+                        jobs.append({
+                            "title": title,
+                            "url": job_url,
+                            "location": location,
+                            "start_date": start_date,
+                            "level": level_info
+                        })
+                if api_worked:
+                    print(f"  [API] Found {len(jobs)} candidate jobs across {len(keywords_to_query)} queries")
+                    return jobs
         except Exception as e:
             print(f"  API failed: {e}. Trying HTML fallback...")
 
-        # HTML Fallback
+        # HTML Fallback across targeted search queries
         try:
-            r = session.get(search_url, timeout=15)
-            r.raise_for_status()
-            soup = BeautifulSoup(r.text, "html.parser")
-            
-            # Check for standard SuccessFactors data table (tr.data-row)
-            rows = soup.find_all("tr", class_="data-row")
-            if rows:
-                jobs = []
-                for row in rows:
-                    a = row.find("a", class_="jobTitle-link") or row.find("a")
-                    if not a:
+            jobs = []
+            seen = set()
+            detail_fetches = 0
+
+            for kw in keywords_to_query:
+                kw_url = add_query_param(search_url, "q", kw) if kw else search_url
+                try:
+                    r = session.get(kw_url, timeout=15)
+                    if r.status_code != 200:
                         continue
-                    href = a.get("href")
+                except Exception:
+                    continue
+
+                soup = BeautifulSoup(r.text, "html.parser")
+                
+                # Check for standard SuccessFactors data table (tr.data-row)
+                rows = soup.find_all("tr", class_="data-row")
+                if rows:
+                    for row in rows:
+                        a = row.find("a", class_="jobTitle-link") or row.find("a")
+                        if not a:
+                            continue
+                        href = a.get("href")
+                        url = f"https://{self.domain}{href}" if href.startswith("/") else href
+                        if url in seen:
+                            continue
+                        title = a.get_text(strip=True)
+                        if not title or len(title) < 3:
+                            continue
+                        seen.add(url)
+                        date_span = row.find(class_="jobDate") or row.find("td", class_="colDate")
+                        start_date = date_span.get_text(strip=True) if date_span else None
+                        loc_span = row.find(class_="jobLocation") or row.find("td", class_="colLocation")
+                        loc = loc_span.get_text(strip=True) if loc_span else "Deutschland"
+                        jobs.append({
+                            "title": title,
+                            "url": url,
+                            "location": loc,
+                            "start_date": start_date,
+                            "level": self.company_name
+                        })
+                    continue
+
+                # Fallback to /job/ links and cards/tiles
+                job_links = soup.find_all("a", href=re.compile(r"/job/"))
+                for link in job_links:
+                    href = link.get("href")
                     url = f"https://{self.domain}{href}" if href.startswith("/") else href
-                    title = a.get_text(strip=True)
+                    if url in seen:
+                        continue
+                    title = link.get_text(strip=True)
+                    if not title:
+                        title = link.parent.get_text(strip=True)
                     if not title or len(title) < 3:
                         continue
-                    date_span = row.find(class_="jobDate") or row.find("td", class_="colDate")
-                    start_date = date_span.get_text(strip=True) if date_span else None
-                    loc_span = row.find(class_="jobLocation") or row.find("td", class_="colLocation")
-                    loc = loc_span.get_text(strip=True) if loc_span else "Deutschland"
+                    seen.add(url)
+                    
+                    parent_card = link.find_parent(class_=re.compile(r"jobCard|card|row|item|tile|sub-section", re.I)) or link.parent.parent
+                    card_text = parent_card.get_text(" ", strip=True) if parent_card else ""
+                    
+                    loc = "Deutschland"
+                    if "Location" in card_text:
+                        m_loc = re.search(r'Location\s*([^,\n\r]+(?:,\s*[^,\n\r]+)?)', card_text)
+                        if m_loc:
+                            loc = m_loc.group(1).strip()
+
+                    # Pre-filter BEFORE fetching detail page for date!
+                    if not self._pre_matches_profile(title, loc):
+                        continue
+
+                    date_match = re.search(r"\b(\d{2}\.\d{2}\.\d{2,4})\b", card_text)
+                    start_date = date_match.group(1) if date_match else None
+                    if not start_date and detail_fetches < self.max_detail_requests:
+                        start_date = self._fetch_page_and_match(
+                            session, url, r'(?:"datePosted"\s*:\s*"|<meta[^>]+itemprop=[\'"]datePosted[\'"][^>]+content=[\'"])([^\'">]+)', group_index=1, use_raw_html=True
+                        )
+                        detail_fetches += 1
+
                     jobs.append({
                         "title": title,
                         "url": url,
                         "location": loc,
-                        "start_date": start_date or datetime.now().strftime("%d.%m.%y"),
+                        "start_date": start_date,
                         "level": self.company_name
                     })
-                if jobs:
-                    print(f"  [HTML Table] Found {len(jobs)} jobs")
-                    return jobs
-
-            # Fallback to /job/ links and cards/tiles
-            job_links = soup.find_all("a", href=re.compile(r"/job/"))
-            jobs = []
-            seen = set()
-            for link in job_links:
-                href = link.get("href")
-                url = f"https://{self.domain}{href}" if href.startswith("/") else href
-                if url in seen:
-                    continue
-                title = link.get_text(strip=True)
-                if not title:
-                    title = link.parent.get_text(strip=True)
-                if not title or len(title) < 5:
-                    continue
-                seen.add(url)
-                
-                parent_card = link.find_parent(class_=re.compile(r"jobCard|card|row|item|tile|sub-section", re.I)) or link.parent.parent
-                card_text = parent_card.get_text(" ", strip=True) if parent_card else ""
-                date_match = re.search(r"\b(\d{2}\.\d{2}\.\d{2,4})\b", card_text)
-                
-                start_date = None
-                if date_match:
-                    start_date = date_match.group(1)
-                elif len(jobs) < self.max_detail_requests:
-                    start_date = self._fetch_page_and_match(
-                        session, url, r'(?:"datePosted"\s*:\s*"|<meta[^>]+itemprop=[\'"]datePosted[\'"][^>]+content=[\'"])([^\'">]+)', group_index=1, use_raw_html=True
-                    )
-                
-                loc = "Deutschland"
-                if "Location" in card_text:
-                    m_loc = re.search(r'Location\s*([^,\n\r]+(?:,\s*[^,\n\r]+)?)', card_text)
-                    if m_loc:
-                        loc = m_loc.group(1).strip()
-
-                jobs.append({
-                    "title": title,
-                    "url": url,
-                    "location": loc,
-                    "start_date": start_date or datetime.now().strftime("%d.%m.%y"),
-                    "level": self.company_name
-                })
-            print(f"  [HTML Fallback] Found {len(jobs)} jobs")
+            print(f"  [HTML] Found {len(jobs)} candidate jobs")
             return jobs
         except Exception as e:
             print(f"  HTML fallback failed: {e}")
@@ -646,110 +994,119 @@ class TalentBrewScraper(BaseScraper):
             facet_count = de_checkbox.get("data-count", self.facet_count)
 
         ajax_url = f"https://{self.domain}/search-jobs/results"
+        keywords_to_query = list(PROFILE_SEARCH_QUERIES) if ENABLE_ROLE_FILTER else [""]
         
-        page = 1
         jobs = []
         seen_urls = set()
+        detail_fetches = 0
         
-        while page <= 5:
-            params = {
-                "ActiveFacetID": active_facet_id,
-                "CurrentPage": str(page),
-                "RecordsPerPage": results_data.get("data-records-per-page", "15"),
-                "TotalPages": results_data.get("data-total-pages", "0"),
-                "TotalResults": results_data.get("data-total-results", "0"),
-                "Distance": results_data.get("data-distance", "50"),
-                "Keywords": results_data.get("data-keywords", ""),
-                "Location": results_data.get("data-location", ""),
-                "Latitude": results_data.get("data-latitude", ""),
-                "Longitude": results_data.get("data-longitude", ""),
-                "ShowRadius": results_data.get("data-show-radius", "False"),
-                "IsPagination": "True" if page > 1 else "False",
-                "CustomFacetName": results_data.get("data-custom-facet-name", ""),
-                "FacetTerm": results_data.get("data-facet-term", ""),
-                "FacetType": results_data.get("data-facet-type", "0"),
-                "SearchResultsModuleName": results_data.get("data-search-results-module-name", "Search Results"),
-                "SearchFiltersModuleName": filter_data.get("data-search-filters-module-name", "Search Filters"),
-                "SortCriteria": "1",
-                "SortDirection": "0",
-                "SearchType": results_data.get("data-search-type", "5"),
-                "ResultsType": results_data.get("data-results-type", "0"),
-                "OrganizationIds": results_data.get("data-organization-ids", ""),
-                
-                "FacetFilters[0].ID": active_facet_id,
-                "FacetFilters[0].FacetType": facet_type,
-                "FacetFilters[0].Count": facet_count,
-                "FacetFilters[0].Display": self.display,
-                "FacetFilters[0].IsApplied": "true",
-                "FacetFilters[0].FieldName": ""
-            }
-            
-            try:
-                r2 = session.get(ajax_url, params=params, headers={"Referer": self.base_url, "X-Requested-With": "XMLHttpRequest"}, timeout=15)
-                r2.raise_for_status()
-                data = r2.json()
-            except Exception as e:
-                print(f"  Error fetching page {page} results: {e}")
-                break
-                
-            if not data.get("hasJobs", False):
-                break
-                
-            soup2 = BeautifulSoup(data.get("results", ""), "html.parser")
-            job_links = soup2.find_all("a", href=re.compile(r"/stellenbeschreibung/|/job-details/|/job/"))
-            if not job_links:
-                break
-                
-            page_jobs_processed = 0
-            for a in job_links:
-                href = a["href"]
-                url = f"https://{self.domain}{href}" if href.startswith("/") else href
-                if url in seen_urls:
-                    continue
-                seen_urls.add(url)
-                page_jobs_processed += 1
-                
-                title_tag = a.find(["h2", "h3"]) or a
-                title = title_tag.get_text(strip=True)
-                
-                location = self.display
-                loc_tag = a.find(class_=re.compile("job-location|location", re.I))
-                if loc_tag:
-                    location = loc_tag.get_text(strip=True).replace("Standort:", "").strip()
+        for kw in keywords_to_query:
+            page = 1
+            while page <= 3:
+                params = {
+                    "ActiveFacetID": active_facet_id,
+                    "CurrentPage": str(page),
+                    "RecordsPerPage": results_data.get("data-records-per-page", "15"),
+                    "TotalPages": results_data.get("data-total-pages", "0"),
+                    "TotalResults": results_data.get("data-total-results", "0"),
+                    "Distance": results_data.get("data-distance", "50"),
+                    "Keywords": kw,
+                    "Location": results_data.get("data-location", ""),
+                    "Latitude": results_data.get("data-latitude", ""),
+                    "Longitude": results_data.get("data-longitude", ""),
+                    "ShowRadius": results_data.get("data-show-radius", "False"),
+                    "IsPagination": "True" if page > 1 else "False",
+                    "CustomFacetName": results_data.get("data-custom-facet-name", ""),
+                    "FacetTerm": results_data.get("data-facet-term", ""),
+                    "FacetType": results_data.get("data-facet-type", "0"),
+                    "SearchResultsModuleName": results_data.get("data-search-results-module-name", "Search Results"),
+                    "SearchFiltersModuleName": filter_data.get("data-search-filters-module-name", "Search Filters"),
+                    "SortCriteria": "1",
+                    "SortDirection": "0",
+                    "SearchType": results_data.get("data-search-type", "5"),
+                    "ResultsType": results_data.get("data-results-type", "0"),
+                    "OrganizationIds": results_data.get("data-organization-ids", ""),
                     
-                category = self.company_name
-                cat_tag = a.find(class_=re.compile("job-category|category", re.I))
-                if cat_tag:
-                    category = cat_tag.get_text(strip=True).replace("Kategorie:", "").strip()
-                    
-                date_text = None
+                    "FacetFilters[0].ID": active_facet_id,
+                    "FacetFilters[0].FacetType": facet_type,
+                    "FacetFilters[0].Count": facet_count,
+                    "FacetFilters[0].Display": self.display,
+                    "FacetFilters[0].IsApplied": "true",
+                    "FacetFilters[0].FieldName": ""
+                }
+                
                 try:
-                    rj = session.get(url, timeout=10)
-                    if rj.status_code == 200:
-                        soup_j = BeautifulSoup(rj.text, "html.parser")
-                        date_tag = soup_j.find(class_=re.compile("job-date|date-posted|posted-date", re.I))
-                        if date_tag:
-                            date_text = date_tag.get_text(strip=True)
-                        else:
-                            m_date = re.search(r'"datePosted"\s*:\s*"([^"]+)"', rj.text)
-                            if m_date:
-                                date_text = m_date.group(1)
-                except Exception:
-                    pass
+                    r2 = session.get(ajax_url, params=params, headers={"Referer": self.base_url, "X-Requested-With": "XMLHttpRequest"}, timeout=15)
+                    r2.raise_for_status()
+                    data = r2.json()
+                except Exception as e:
+                    print(f"  Error fetching kw='{kw}' page {page}: {e}")
+                    break
                     
-                jobs.append({
-                    "title": title,
-                    "url": url,
-                    "location": location,
-                    "start_date": date_text or datetime.now().strftime("%d.%m.%y"),
-                    "level": category
-                })
-                
-            if page_jobs_processed == 0:
-                break
-            page += 1
+                if not data.get("hasJobs", False):
+                    break
+                    
+                soup2 = BeautifulSoup(data.get("results", ""), "html.parser")
+                job_links = soup2.find_all("a", href=re.compile(r"/stellenbeschreibung/|/job-details/|/job/"))
+                if not job_links:
+                    break
+                    
+                page_jobs_processed = 0
+                for a in job_links:
+                    href = a["href"]
+                    url = f"https://{self.domain}{href}" if href.startswith("/") else href
+                    if url in seen_urls:
+                        continue
+                    seen_urls.add(url)
+                    page_jobs_processed += 1
+                    
+                    title_tag = a.find(["h2", "h3"]) or a
+                    title = title_tag.get_text(strip=True)
+                    
+                    location = self.display
+                    loc_tag = a.find(class_=re.compile("job-location|location", re.I))
+                    if loc_tag:
+                        location = loc_tag.get_text(strip=True).replace("Standort:", "").strip()
+                        
+                    category = self.company_name
+                    cat_tag = a.find(class_=re.compile("job-category|category", re.I))
+                    if cat_tag:
+                        category = cat_tag.get_text(strip=True).replace("Kategorie:", "").strip()
+
+                    # Pre-filter BEFORE fetching individual job detail pages!
+                    if not self._pre_matches_profile(title, location, category):
+                        continue
+                        
+                    date_text = None
+                    if detail_fetches < self.max_detail_requests:
+                        try:
+                            rj = session.get(url, timeout=10)
+                            detail_fetches += 1
+                            if rj.status_code == 200:
+                                soup_j = BeautifulSoup(rj.text, "html.parser")
+                                date_tag = soup_j.find(class_=re.compile("job-date|date-posted|posted-date", re.I))
+                                if date_tag:
+                                    date_text = date_tag.get_text(strip=True)
+                                else:
+                                    m_date = re.search(r'"datePosted"\s*:\s*"([^"]+)"', rj.text)
+                                    if m_date:
+                                        date_text = m_date.group(1)
+                        except Exception:
+                            pass
+                        
+                    jobs.append({
+                        "title": title,
+                        "url": url,
+                        "location": location,
+                        "start_date": date_text,
+                        "level": category
+                    })
+                    
+                if page_jobs_processed == 0:
+                    break
+                page += 1
             
-        print(f"  Found {len(jobs)} jobs")
+        print(f"  Found {len(jobs)} candidate jobs")
         return jobs
 
 class AstraZenecaScraper(BaseScraper):
@@ -758,38 +1115,47 @@ class AstraZenecaScraper(BaseScraper):
 
     def fetch_jobs(self, session):
         print(f"[{self.company_name}] Scraping AstraZeneca Eightfold PCSX API...")
+        queries = ("Medical Science Liaison", "MSL", "Patient", "Medical Affairs", "Policy") if ENABLE_ROLE_FILTER else ("",)
         jobs = []
-        start = 0
+        seen_ids = set()
         try:
-            while len(jobs) < 50:
-                api_url = f"{self.base_url}&start={start}"
-                r = session.get(api_url, timeout=15)
-                r.raise_for_status()
-                data = r.json()
-                positions = data.get("data", {}).get("positions", [])
-                if not positions:
-                    break
-                for item in positions:
-                    title = item.get("name")
-                    job_id = item.get("id")
-                    pos_url = item.get("positionUrl")
-                    url = f"https://astrazeneca.eightfold.ai{pos_url}" if pos_url else f"https://astrazeneca.eightfold.ai/careers/job/{job_id}"
-                    locations = item.get("locations", [])
-                    location = ", ".join(locations) if locations else "Deutschland"
-                    pub_timestamp = item.get("postedTs") or item.get("creationTs")
-                    if title and job_id:
+            for q in queries:
+                start = 0
+                fetched_for_q = 0
+                while fetched_for_q < 40:
+                    api_url = f"{self.base_url}&start={start}"
+                    if q:
+                        api_url += f"&query={quote_plus(q)}"
+                    r = session.get(api_url, timeout=15)
+                    r.raise_for_status()
+                    data = r.json()
+                    positions = data.get("data", {}).get("positions", [])
+                    if not positions:
+                        break
+                    for item in positions:
+                        title = item.get("name")
+                        job_id = item.get("id")
+                        if not (title and job_id) or job_id in seen_ids:
+                            continue
+                        seen_ids.add(job_id)
+                        pos_url = item.get("positionUrl")
+                        url = f"https://astrazeneca.eightfold.ai{pos_url}" if pos_url else f"https://astrazeneca.eightfold.ai/careers/job/{job_id}"
+                        locations = item.get("locations", [])
+                        location = ", ".join(locations) if locations else "Deutschland"
+                        pub_timestamp = item.get("postedTs") or item.get("creationTs")
                         jobs.append({
                             "title": title,
                             "url": url,
                             "location": location,
-                            "start_date": pub_timestamp or datetime.now().strftime("%d.%m.%y"),
+                            "start_date": pub_timestamp,
                             "level": item.get("department")
                         })
-                count = data.get("data", {}).get("count", 0)
-                start += len(positions)
-                if start >= count:
-                    break
-            print(f"  Found {len(jobs)} jobs")
+                    count = data.get("data", {}).get("count", 0)
+                    start += len(positions)
+                    fetched_for_q += len(positions)
+                    if start >= count:
+                        break
+            print(f"  Found {len(jobs)} candidate jobs")
             return jobs
         except Exception as e:
             print(f"  AstraZeneca scraping failed: {e}")
@@ -806,52 +1172,131 @@ class WorkdayScraper(BaseScraper):
         self.url_prefix = url_prefix or f"https://{host}/{site}"
         super().__init__(company_name, f"https://{host}/wday/cxs/{tenant}/{site}/jobs")
 
+    def _discover_germany_facet(self, facets):
+        """Recursively inspects Workday facets to find a Germany country facet."""
+        for f in facets or []:
+            fp = f.get("facetParameter")
+            for v in f.get("values", []):
+                if isinstance(v, dict) and "values" in v:
+                    sub_fp = v.get("facetParameter") or fp
+                    for sv in v.get("values", []):
+                        desc = (sv.get("descriptor") or "").lower()
+                        if desc in ("germany", "deutschland") or "germany" == desc:
+                            if sub_fp and sv.get("id"):
+                                return {sub_fp: [sv["id"]]}
+                elif isinstance(v, dict):
+                    desc = (v.get("descriptor") or "").lower()
+                    if desc in ("germany", "deutschland"):
+                        if fp and v.get("id"):
+                            return {fp: [v["id"]]}
+        return None
+
     def fetch_jobs(self, session):
         print(f"[{self.company_name}] Scraping Workday CXS API...")
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json"
         }
-        payload = {
-            "limit": self.limit,
-            "offset": 0,
-            "searchText": self.search_text,
-            "appliedFacets": self.applied_facets
-        }
-        try:
+
+        jobs = []
+        seen_paths = set()
+        detail_fetches = 0
+        active_facets = dict(self.applied_facets)
+
+        def query_workday(search_text, facets, offset=0):
+            time.sleep(0.5)  # Polite pacing to minimize Workday 429 throttling
+            payload = {
+                "limit": self.limit,
+                "offset": offset,
+                "searchText": search_text,
+                "appliedFacets": facets
+            }
             r = session.post(self.base_url, json=payload, headers=headers, timeout=15)
             r.raise_for_status()
-            data = r.json()
-            raw_postings = data.get("jobPostings", [])
-            jobs = []
+            return r.json()
+
+        def process_postings(raw_postings):
+            nonlocal detail_fetches
             for posting in raw_postings:
                 title = posting.get("title")
                 path = posting.get("externalPath")
+                if not (title and path) or path in seen_paths:
+                    continue
+                seen_paths.add(path)
                 posted_date = posting.get("postedOn")
-                location = posting.get("locationsText", "Deutschland")
-                if title and path:
-                    if not posted_date and len(jobs) < self.max_detail_requests:
-                        try:
-                            det_url = f"https://{self.host}/wday/cxs/{self.tenant}/{self.site}{path}"
-                            r_det = session.get(det_url, headers={"Accept": "application/json"}, timeout=10)
-                            if r_det.status_code == 200:
-                                d_info = r_det.json().get("jobPostingInfo", {})
-                                posted_date = d_info.get("postedOn") or d_info.get("startDate")
-                        except Exception:
-                            pass
-                    job_url = f"{self.url_prefix}{path}"
-                    jobs.append({
-                        "title": title,
-                        "url": job_url,
-                        "location": location,
-                        "start_date": posted_date or datetime.now().strftime("%d.%m.%y"),
-                        "level": self.company_name
-                    })
-            print(f"  Found {len(jobs)} jobs")
+                location = posting.get("locationsText") or "Deutschland"
+
+                # Pre-filter BEFORE fetching detail page for missing date
+                if not self._pre_matches_profile(title, location):
+                    continue
+
+                if not posted_date and detail_fetches < self.max_detail_requests:
+                    try:
+                        time.sleep(0.3)
+                        det_url = f"https://{self.host}/wday/cxs/{self.tenant}/{self.site}{path}"
+                        r_det = session.get(det_url, headers={"Accept": "application/json"}, timeout=10)
+                        detail_fetches += 1
+                        if r_det.status_code == 200:
+                            d_info = r_det.json().get("jobPostingInfo", {})
+                            posted_date = d_info.get("postedOn") or d_info.get("startDate")
+                    except Exception:
+                        pass
+                job_url = f"{self.url_prefix}{path}"
+                jobs.append({
+                    "title": title,
+                    "url": job_url,
+                    "location": location,
+                    "start_date": posted_date,
+                    "level": self.company_name
+                })
+
+        try:
+            # First request: use configured country facet or probe with Medical Germany to discover Germany facet
+            if not active_facets:
+                first_data = query_workday("Medical", {}, offset=0)
+                discovered = self._discover_germany_facet(first_data.get("facets"))
+                if discovered:
+                    active_facets = discovered
+
+            if active_facets:
+                # Germany facet is active: first check total Germany jobs (many pharma DE portals have <60 total jobs!)
+                base_data = query_workday("", active_facets, offset=0)
+                total_de = base_data.get("total", 0)
+                process_postings(base_data.get("jobPostings", []))
+                if total_de <= 80:
+                    # Paginate all Germany jobs directly (catches 100% of German & English titles)
+                    offset = self.limit
+                    while offset < total_de:
+                        page_data = query_workday("", active_facets, offset=offset)
+                        postings = page_data.get("jobPostings", [])
+                        if not postings:
+                            break
+                        process_postings(postings)
+                        offset += self.limit
+                else:
+                    # Large Germany portal (>80 jobs): run targeted profile keyword queries within Germany
+                    for kw in ("Medical", "MSL", "Patient", "Affairs"):
+                        kw_data = query_workday(kw, active_facets, offset=0)
+                        process_postings(kw_data.get("jobPostings", []))
+                        if kw_data.get("total", 0) > self.limit:
+                            kw_data2 = query_workday(kw, active_facets, offset=self.limit)
+                            process_postings(kw_data2.get("jobPostings", []))
+            else:
+                # No country facet discovered: run targeted Germany + keyword queries
+                search_terms = (
+                    ("Medical Germany", "MSL Germany", "Patient Germany", "Affairs Germany")
+                    if ENABLE_ROLE_FILTER
+                    else (self.search_text,)
+                )
+                for term in search_terms:
+                    data = query_workday(term, {}, offset=0)
+                    process_postings(data.get("jobPostings", []))
+
+            print(f"  Found {len(jobs)} candidate jobs")
             return jobs
         except Exception as e:
             print(f"  {self.company_name} Workday API failed: {e}")
-            return []
+            return jobs
 
 class PfizerScraper(WorkdayScraper):
     def __init__(self):
@@ -875,16 +1320,29 @@ class PhenomScraper(BaseScraper):
         print(f"[{self.company_name}] Scraping Phenom DDO state...")
         jobs = []
         seen = set()
-        for offset in self.max_offsets:
-            sep = "&" if "?" in self.base_url else "?"
-            url = f"{self.base_url}{sep}from={offset}"
-            try:
-                r = session.get(url, timeout=15)
-                r.raise_for_status()
-                m = re.search(r'phApp\.ddo\s*=\s*(\{.*?\});', r.text)
-                if m:
+
+        # Run targeted Germany + role keyword queries so MSL / Medical / Advocacy jobs aren't buried
+        if ENABLE_ROLE_FILTER:
+            query_urls = [
+                add_query_param(self.base_url, "keywords", f"{kw} Germany")
+                for kw in ("Medical", "MSL", "Patient", "Affairs")
+            ]
+        else:
+            query_urls = [self.base_url]
+
+        for q_url in query_urls:
+            for offset in self.max_offsets:
+                url = add_query_param(q_url, "from", str(offset))
+                try:
+                    r = session.get(url, timeout=15)
+                    r.raise_for_status()
+                    m = re.search(r'phApp\.ddo\s*=\s*(\{.*?\});', r.text)
+                    if not m:
+                        break
                     ddo = json.loads(m.group(1))
                     raw_jobs = ddo.get('eagerLoadRefineSearch', {}).get('data', {}).get('jobs', [])
+                    if not raw_jobs:
+                        break
                     for j in raw_jobs:
                         title = j.get("title")
                         job_seq = j.get("jobSeqNo")
@@ -895,7 +1353,7 @@ class PhenomScraper(BaseScraper):
                         is_germany = False
                         if country and country.lower() in ["germany", "deutschland", "de"]:
                             is_germany = True
-                        elif location and any(k in location.lower() for k in ["germany", "deutschland", "de"]):
+                        elif is_germany_location(location, title or ""):
                             is_germany = True
                             
                         if is_germany and title and job_seq:
@@ -909,22 +1367,24 @@ class PhenomScraper(BaseScraper):
                                 "title": title,
                                 "url": job_url,
                                 "location": location,
-                                "start_date": posted_date or datetime.now().strftime("%d.%m.%y"),
+                                "start_date": posted_date,
                                 "level": j.get("category") or self.company_name
                             })
-            except Exception as e:
-                print(f"  [{self.company_name}] Phenom offset {offset} failed: {e}")
-                break
-        print(f"  Found {len(jobs)} jobs")
+                    if len(raw_jobs) < 10:
+                        break
+                except Exception as e:
+                    print(f"  [{self.company_name}] Phenom offset {offset} failed: {e}")
+                    break
+        print(f"  Found {len(jobs)} candidate jobs")
         return jobs
 
 class MerckScraper(PhenomScraper):
     def __init__(self):
         super().__init__(
             "Merck", 
-            "https://careers.merckgroup.com/de/de/search-results?s=1", 
+            "https://careers.merckgroup.com/de/de/search-results", 
             "https://careers.merckgroup.com/de/de/job",
-            max_offsets=(0, 10, 20, 30, 40)
+            max_offsets=(0, 10, 20)
         )
 
 class KadeScraper(BaseScraper):
@@ -952,26 +1412,27 @@ class KadeScraper(BaseScraper):
                     title = a.get_text(strip=True)
                     if not title:
                         title = a.parent.get_text(strip=True)
-                    if not title or len(title) < 5:
+                    if not title or len(title) < 3:
+                        continue
+
+                    if not self._pre_matches_profile(title, "Deutschland"):
                         continue
                     
-                    if processed_count >= self.max_detail_requests:
-                        print(f"  [{self.company_name}] Reached max detail requests limit ({self.max_detail_requests}). Stopping.")
-                        break
-                        
-                    start_date = self._fetch_page_and_match(
-                        session, url, r"\b\d{2}\.\d{2}\.\d{4}\b", group_index=0, use_raw_html=False
-                    )
-                    processed_count += 1
+                    start_date = None
+                    if processed_count < self.max_detail_requests:
+                        start_date = self._fetch_page_and_match(
+                            session, url, r"\b\d{2}\.\d{2}\.\d{4}\b", group_index=0, use_raw_html=False
+                        )
+                        processed_count += 1
                         
                     jobs.append({
                         "title": title,
                         "url": url,
                         "location": "Deutschland",
-                        "start_date": start_date or datetime.now().strftime("%d.%m.%y"),
+                        "start_date": start_date,
                         "level": "DR. KADE"
                     })
-            print(f"  Found {len(jobs)} jobs")
+            print(f"  Found {len(jobs)} candidate jobs")
             return jobs
         except Exception as e:
             print(f"  Kade scraping failed: {e}")
@@ -983,53 +1444,61 @@ class TevaScraper(BaseScraper):
 
     def fetch_jobs(self, session):
         print(f"[{self.company_name}] Scraping Teva Eightfold HTML...")
+        queries = PROFILE_SEARCH_QUERIES if ENABLE_ROLE_FILTER else ("",)
+        jobs = []
+        seen_ids = set()
         try:
-            r = session.get(self.base_url, timeout=15)
-            r.raise_for_status()
-            soup = BeautifulSoup(r.text, "html.parser")
-            script_tag = soup.find("code", id="smartApplyData")
-            if not script_tag:
-                print("  Error: code#smartApplyData tag not found in Teva HTML.")
-                return []
-            import html
-            unescaped_json = html.unescape(script_tag.get_text(strip=True))
-            data = json.loads(unescaped_json)
-            raw_jobs = data.get("positions", [])
-            jobs = []
-            for item in raw_jobs:
-                title = item.get("name")
-                job_id = item.get("id")
-                url = item.get("canonicalPositionUrl") or f"https://www.careers.teva/careers/job/{job_id}"
-                locations = item.get("locations", [])
-                location = ", ".join(locations) if locations else "Deutschland"
-                pub_timestamp = item.get("t_create") or item.get("t_update")
-                if title and job_id:
+            for q in queries:
+                url_q = add_query_param(self.base_url, "query", q) if q else self.base_url
+                r = session.get(url_q, timeout=15)
+                r.raise_for_status()
+                soup = BeautifulSoup(r.text, "html.parser")
+                script_tag = soup.find("code", id="smartApplyData")
+                if not script_tag:
+                    continue
+                unescaped_json = html.unescape(script_tag.get_text(strip=True))
+                data = json.loads(unescaped_json)
+                for item in data.get("positions", []):
+                    title = item.get("name")
+                    job_id = item.get("id")
+                    if not (title and job_id) or job_id in seen_ids:
+                        continue
+                    seen_ids.add(job_id)
+                    url = item.get("canonicalPositionUrl") or f"https://www.careers.teva/careers/job/{job_id}"
+                    locations = item.get("locations", [])
+                    location = ", ".join(locations) if locations else "Deutschland"
+                    pub_timestamp = item.get("t_create") or item.get("t_update")
                     jobs.append({
                         "title": title,
                         "url": url,
                         "location": location,
-                        "start_date": pub_timestamp or datetime.now().strftime("%d.%m.%y"),
+                        "start_date": pub_timestamp,
                         "level": item.get("department", "Teva / ratiopharm")
                     })
-            print(f"  Found {len(jobs)} jobs")
+            print(f"  Found {len(jobs)} candidate jobs")
             return jobs
         except Exception as e:
             print(f"  Teva scraping failed: {e}")
-            return []
+            return jobs
 
 class NovartisScraper(BaseScraper):
     def __init__(self):
-        super().__init__("Novartis", "https://www.novartis.com/de-de/careers/career-search?country%5B0%5D=LOC_DE&field_alternative_country%5B0%5D=LOC_DE")
+        super().__init__("Novartis", "https://www.novartis.com/de-de/careers/career-search?country%5B0%5D=LOC_DE&field_alternative_country%5B0%5D=LOC_DE&items_per_page=50")
 
     def fetch_jobs(self, session):
         print(f"[{self.company_name}] Scraping Novartis HTML Table...")
+        queries = ("", "Medical", "MSL", "Patient", "Affairs") if ENABLE_ROLE_FILTER else ("",)
+        jobs = []
+        seen = set()
         try:
-            r = session.get(self.base_url, timeout=15)
-            r.raise_for_status()
-            soup = BeautifulSoup(r.text, "html.parser")
-            table = soup.find("table")
-            jobs = []
-            if table:
+            for q in queries:
+                url_q = add_query_param(self.base_url, "search_api_fulltext", q) if q else self.base_url
+                r = session.get(url_q, timeout=15)
+                r.raise_for_status()
+                soup = BeautifulSoup(r.text, "html.parser")
+                table = soup.find("table")
+                if not table:
+                    continue
                 rows = table.find_all("tr")[1:]
                 for tr in rows:
                     cols = tr.find_all("td")
@@ -1045,70 +1514,76 @@ class NovartisScraper(BaseScraper):
                             title = re.sub(r'Regulär.*|Regular.*|Befristet.*|Temporary.*', '', title).strip()
                             href = a["href"]
                             url = f"https://www.novartis.com{href}" if href.startswith("/") else href
-                            
+                            if url in seen:
+                                continue
+                            seen.add(url)
                             jobs.append({
                                 "title": title,
                                 "url": url,
-                                "location": f"{location}, Deutschland",
+                                "location": f"{location}, Deutschland" if location else "Deutschland",
                                 "start_date": date_text,
                                 "level": business
                             })
-            print(f"  Found {len(jobs)} jobs")
+            print(f"  Found {len(jobs)} candidate jobs")
             return jobs
         except Exception as e:
             print(f"  Novartis scraping failed: {e}")
-            return []
+            return jobs
 
 class JNJScraper(BaseScraper):
     def __init__(self):
-        super().__init__("J&J", "https://www.careers.jnj.com/en/jobs/?search=&country=Germany&pagesize=20#results")
+        super().__init__("J&J", "https://www.careers.jnj.com/en/jobs/?search=&country=Germany&pagesize=50")
 
     def fetch_jobs(self, session):
         print(f"[{self.company_name}] Scraping J&J Career List...")
         headers = {
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
         }
+        queries = ("Medical", "MSL", "Patient", "Affairs", "Policy") if ENABLE_ROLE_FILTER else ("",)
+        jobs = []
+        seen = set()
+        processed_count = 0
         try:
-            r = session.get(self.base_url, headers=headers, timeout=15)
-            r.raise_for_status()
-            soup = BeautifulSoup(r.text, "html.parser")
-            
-            jobs = []
-            seen = set()
-            processed_count = 0
-            job_links = soup.find_all('a', href=re.compile(r'/jobs/r-'))
-            for link in job_links:
-                href = link['href']
-                url = f"https://www.careers.jnj.com{href}" if href.startswith("/") else href
-                if url in seen:
-                    continue
-                seen.add(url)
+            for q in queries:
+                url_q = add_query_param(self.base_url, "search", q)
+                r = session.get(url_q, headers=headers, timeout=15)
+                r.raise_for_status()
+                soup = BeautifulSoup(r.text, "html.parser")
                 
-                title = link.get_text(strip=True)
-                if not title or len(title) < 3:
-                    continue
-                
-                if processed_count >= self.max_detail_requests:
-                    print(f"  [{self.company_name}] Reached max detail requests limit ({self.max_detail_requests}). Stopping.")
-                    break
-                
-                start_date = self._fetch_page_and_match(
-                    session, url, r'"datePosted"\s*:\s*"([^"]+)"', group_index=1, use_raw_html=True, headers=headers
-                )
-                processed_count += 1
+                job_links = soup.find_all('a', href=re.compile(r'/jobs/r-'))
+                for link in job_links:
+                    href = link['href']
+                    url = f"https://www.careers.jnj.com{href}" if href.startswith("/") else href
+                    if url in seen:
+                        continue
+                    seen.add(url)
                     
-                jobs.append({
-                    "title": title,
-                    "url": url,
-                    "location": "Deutschland",
-                    "start_date": start_date or datetime.now().strftime("%d.%m.%y"),
-                    "level": "J&J"
-                })
-            print(f"  Found {len(jobs)} jobs")
+                    title = link.get_text(strip=True)
+                    if not title or len(title) < 3:
+                        continue
+
+                    if not self._pre_matches_profile(title, "Deutschland"):
+                        continue
+                    
+                    start_date = None
+                    if processed_count < self.max_detail_requests:
+                        start_date = self._fetch_page_and_match(
+                            session, url, r'"datePosted"\s*:\s*"([^"]+)"', group_index=1, use_raw_html=True, headers=headers
+                        )
+                        processed_count += 1
+                        
+                    jobs.append({
+                        "title": title,
+                        "url": url,
+                        "location": "Deutschland",
+                        "start_date": start_date,
+                        "level": "J&J"
+                    })
+            print(f"  Found {len(jobs)} candidate jobs")
             return jobs
         except Exception as e:
             print(f"  J&J scraping failed: {e}")
-            return []
+            return jobs
 
 class AenovaScraper(BaseScraper):
     def __init__(self):
@@ -1144,10 +1619,10 @@ class AenovaScraper(BaseScraper):
                     "title": title,
                     "url": url,
                     "location": location,
-                    "start_date": date_str or datetime.now().strftime("%d.%m.%y"),
+                    "start_date": date_str,
                     "level": "Aenova"
                 })
-            print(f"  Found {len(jobs)} jobs")
+            print(f"  Found {len(jobs)} candidate jobs")
             return jobs
         except Exception as e:
             print(f"  Aenova scraping failed: {e}")
@@ -1176,7 +1651,7 @@ class BerlinChemieScraper(BaseScraper):
                             m_policy = re.search(r'"filter_by"\s*:\s*"([^"]+)"', decoded)
                             if m_policy:
                                 policy = m_policy.group(1)
-                                if 'aussendienst' in policy or 'professionals' in policy:
+                                if 'professionals' in policy or 'aussendienst' in policy:
                                     found_key = c
                                     filter_by_policy = policy
                                     break
@@ -1194,29 +1669,34 @@ class BerlinChemieScraper(BaseScraper):
                     "Origin": "https://karriere.berlin-chemie.de",
                     "Referer": "https://karriere.berlin-chemie.de/"
                 }
+                ts_queries = ("*", "Medical", "MSL", "Patient") if ENABLE_ROLE_FILTER else ("*",)
                 payload = {
                     "searches": [
                         {
                             "collection": "offers",
-                            "q": "*",
+                            "q": q,
                             "query_by": "title",
                             "filter_by": filter_by_policy,
                             "page": 1,
-                            "per_page": 50,
+                            "per_page": 100,
                             "sort_by": "create_date_timestamp:desc"
                         }
+                        for q in ts_queries
                     ]
                 }
                 resp = session.post(f"{api_url}?x-typesense-api-key={found_key}", json=payload, headers=headers, timeout=15)
                 if resp.status_code == 200:
                     results = resp.json().get("results", [])
-                    if results:
-                        hits = results[0].get("hits", [])
-                        jobs = []
-                        for hit in hits:
+                    jobs = []
+                    seen_urls = set()
+                    for res_block in results:
+                        for hit in res_block.get("hits", []):
                             doc = hit.get("document", {})
                             title = doc.get("title")
                             url = doc.get("url")
+                            if not (title and url) or url in seen_urls:
+                                continue
+                            seen_urls.add(url)
                             location = doc.get("location", "Deutschland")
                             pub_timestamp = doc.get("create_date_timestamp")
                             start_date = None
@@ -1225,17 +1705,16 @@ class BerlinChemieScraper(BaseScraper):
                                     start_date = datetime.fromtimestamp(pub_timestamp).strftime("%d.%m.%y")
                                 except Exception:
                                     pass
-                            if title and url:
-                                jobs.append({
-                                    "title": title,
-                                    "url": url,
-                                    "location": location,
-                                    "start_date": start_date or datetime.now().strftime("%d.%m.%y"),
-                                    "level": doc.get("department", "Berlin-Chemie")
-                                })
-                        if jobs:
-                            print(f"  [Typesense] Found {len(jobs)} jobs")
-                            return jobs
+                            jobs.append({
+                                "title": title,
+                                "url": url,
+                                "location": location,
+                                "start_date": start_date,
+                                "level": doc.get("department", "Berlin-Chemie")
+                            })
+                    if jobs:
+                        print(f"  [Typesense] Found {len(jobs)} candidate jobs")
+                        return jobs
             
             # HTML Fallback from search page
             soup = BeautifulSoup(r.text, "html.parser")
@@ -1246,17 +1725,17 @@ class BerlinChemieScraper(BaseScraper):
                 if "/jobs/" in href and href not in seen:
                     seen.add(href)
                     title = a.get_text(strip=True)
-                    if not title or len(title) < 5:
+                    if not title or len(title) < 3:
                         continue
                     url = href if href.startswith("http") else f"https://karriere.berlin-chemie.de{href}"
                     jobs.append({
                         "title": title,
                         "url": url,
                         "location": "Deutschland",
-                        "start_date": datetime.now().strftime("%d.%m.%y"),
+                        "start_date": None,
                         "level": "Berlin-Chemie"
                     })
-            print(f"  [HTML Fallback] Found {len(jobs)} jobs")
+            print(f"  [HTML Fallback] Found {len(jobs)} candidate jobs")
             return jobs
         except Exception as e:
             print(f"  Berlin-Chemie scraping failed: {e}")
@@ -1287,26 +1766,27 @@ class AristoScraper(BaseScraper):
                     title = a.get_text(strip=True)
                     if not title:
                         title = a.parent.get_text(strip=True)
-                    if not title or len(title) < 5:
+                    if not title or len(title) < 3:
+                        continue
+
+                    if not self._pre_matches_profile(title, "Deutschland"):
                         continue
                     
-                    if processed_count >= self.max_detail_requests:
-                        print(f"  [{self.company_name}] Reached max detail requests limit ({self.max_detail_requests}). Stopping.")
-                        break
-                        
-                    start_date = self._fetch_page_and_match(
-                        session, url, r"\b\d{1,2}\.\s+[a-zA-Zäöüß]+\s+\d{4}\b", group_index=0, use_raw_html=False
-                    )
-                    processed_count += 1
+                    start_date = None
+                    if processed_count < self.max_detail_requests:
+                        start_date = self._fetch_page_and_match(
+                            session, url, r"\b\d{1,2}\.\s+[a-zA-Zäöüß]+\s+\d{4}\b", group_index=0, use_raw_html=False
+                        )
+                        processed_count += 1
                         
                     jobs.append({
                         "title": title,
                         "url": url,
                         "location": "Deutschland",
-                        "start_date": start_date or datetime.now().strftime("%d.%m.%y"),
+                        "start_date": start_date,
                         "level": "Aristo Pharma"
                     })
-            print(f"  Found {len(jobs)} jobs")
+            print(f"  Found {len(jobs)} candidate jobs")
             return jobs
         except Exception as e:
             print(f"  Aristo scraping failed: {e}")
@@ -1325,16 +1805,17 @@ class GreenhouseScraper(BaseScraper):
             data = r.json()
             jobs = []
             for j in data.get("jobs", []):
-                loc_name = (j.get("location", {}).get("name") or "").lower()
-                if self.location_filter in loc_name or "deutschland" in loc_name:
+                loc_name = (j.get("location", {}).get("name") or "")
+                loc_lower = loc_name.lower()
+                if self.location_filter in loc_lower or "deutschland" in loc_lower or "dach" in loc_lower:
                     jobs.append({
                         "title": j.get("title"),
                         "url": j.get("absolute_url"),
-                        "location": j.get("location", {}).get("name", "Deutschland"),
+                        "location": loc_name or "Deutschland",
                         "start_date": j.get("updated_at"),
                         "level": self.company_name
                     })
-            print(f"  Found {len(jobs)} jobs")
+            print(f"  Found {len(jobs)} candidate jobs")
             return jobs
         except Exception as e:
             print(f"  {self.company_name} Greenhouse scraping failed: {e}")
@@ -1349,7 +1830,12 @@ class SmartRecruitersScraper(BaseScraper):
     def fetch_jobs(self, session):
         print(f"[{self.company_name}] Scraping SmartRecruiters API...")
         try:
-            r = session.get(self.base_url, timeout=15)
+            # Filter directly by country=de & limit=100 so DE jobs aren't lost on later global pages
+            r = session.get(
+                self.base_url,
+                params={"country": self.country_filter, "limit": 100},
+                timeout=15
+            )
             r.raise_for_status()
             data = r.json()
             jobs = []
@@ -1359,14 +1845,17 @@ class SmartRecruitersScraper(BaseScraper):
                     job_id = j.get("id")
                     loc = j.get("location", {}).get("fullLocation") or j.get("location", {}).get("city") or "Deutschland"
                     job_url = f"https://jobs.smartrecruiters.com/{self.company_identifier}/{job_id}"
+                    dept = j.get("department")
+                    if isinstance(dept, dict):
+                        dept = dept.get("label") or self.company_name
                     jobs.append({
                         "title": j.get("name"),
                         "url": job_url,
                         "location": loc,
                         "start_date": j.get("releasedDate"),
-                        "level": j.get("department") or self.company_name
+                        "level": dept or self.company_name
                     })
-            print(f"  Found {len(jobs)} jobs")
+            print(f"  Found {len(jobs)} candidate jobs")
             return jobs
         except Exception as e:
             print(f"  {self.company_name} SmartRecruiters scraping failed: {e}")
@@ -1374,7 +1863,7 @@ class SmartRecruitersScraper(BaseScraper):
 
 class JibeScraper(BaseScraper):
     def __init__(self, company_name, domain, location="Germany"):
-        super().__init__(company_name, f"https://{domain}/api/jobs?location={location}")
+        super().__init__(company_name, f"https://{domain}/api/jobs?location={location}&limit=100")
         self.domain = domain
 
     def fetch_jobs(self, session):
@@ -1399,7 +1888,7 @@ class JibeScraper(BaseScraper):
                         "start_date": posted,
                         "level": self.company_name
                     })
-            print(f"  Found {len(jobs)} jobs")
+            print(f"  Found {len(jobs)} candidate jobs")
             return jobs
         except Exception as e:
             print(f"  {self.company_name} Jibe scraping failed: {e}")
@@ -1407,57 +1896,61 @@ class JibeScraper(BaseScraper):
 
 class AbbVieScraper(BaseScraper):
     def __init__(self):
-        super().__init__("AbbVie", "https://careers.abbvie.com/en/jobs?q=Germany")
+        super().__init__("AbbVie", "https://careers.abbvie.com/en/jobs?location=Germany")
 
     def fetch_jobs(self, session):
         print(f"[{self.company_name}] Scraping AbbVie careers...")
+        queries = ("Medical", "MSL", "Patient", "Affairs", "Policy") if ENABLE_ROLE_FILTER else ("",)
+        jobs = []
+        seen = set()
+        processed_count = 0
         try:
-            r = session.get(self.base_url, timeout=15)
-            r.raise_for_status()
-            soup = BeautifulSoup(r.text, "html.parser")
-            job_links = soup.find_all("a", href=re.compile(r"/en/job/"))
-            jobs = []
-            seen = set()
-            processed_count = 0
-            for link in job_links:
-                href = link.get("href")
-                url = f"https://careers.abbvie.com{href}" if href.startswith("/") else href
-                if url in seen:
-                    continue
-                seen.add(url)
-                title = link.get_text(strip=True)
-                if not title or title.lower() in ["learn more", "apply"]:
-                    continue
-                if len(title) < 5:
-                    continue
-                
-                card = link.find_parent(class_=re.compile(r"card|job", re.I)) or link.parent.parent
-                location = "Deutschland"
-                if card:
-                    card_text = card.get_text(" | ", strip=True)
-                    m_loc = re.search(r'Location\s*\|\s*([^|]+)', card_text)
-                    if m_loc:
-                        location = m_loc.group(1).strip()
+            for q in queries:
+                url_q = add_query_param(self.base_url, "q", q) if q else self.base_url
+                r = session.get(url_q, timeout=15)
+                r.raise_for_status()
+                soup = BeautifulSoup(r.text, "html.parser")
+                job_links = soup.find_all("a", href=re.compile(r"/en/job/"))
+                for link in job_links:
+                    href = link.get("href")
+                    url = f"https://careers.abbvie.com{href}" if href.startswith("/") else href
+                    if url in seen:
+                        continue
+                    seen.add(url)
+                    title = link.get_text(strip=True)
+                    if not title or title.lower() in ["learn more", "apply"] or len(title) < 3:
+                        continue
+                    
+                    card = link.find_parent(class_=re.compile(r"card|job", re.I)) or link.parent.parent
+                    location = "Deutschland"
+                    if card:
+                        card_text = card.get_text(" | ", strip=True)
+                        m_loc = re.search(r'Location\s*\|\s*([^|]+)', card_text)
+                        if m_loc:
+                            location = m_loc.group(1).strip()
 
-                start_date = None
-                if processed_count < self.max_detail_requests:
-                    start_date = self._fetch_page_and_match(
-                        session, url, r'"datePosted"\s*:\s*"([^"]+)"', group_index=1, use_raw_html=True
-                    )
-                    processed_count += 1
+                    if not self._pre_matches_profile(title, location):
+                        continue
 
-                jobs.append({
-                    "title": title,
-                    "url": url,
-                    "location": location,
-                    "start_date": start_date or datetime.now().strftime("%d.%m.%y"),
-                    "level": "AbbVie"
-                })
-            print(f"  Found {len(jobs)} jobs")
+                    start_date = None
+                    if processed_count < self.max_detail_requests:
+                        start_date = self._fetch_page_and_match(
+                            session, url, r'"datePosted"\s*:\s*"([^"]+)"', group_index=1, use_raw_html=True
+                        )
+                        processed_count += 1
+
+                    jobs.append({
+                        "title": title,
+                        "url": url,
+                        "location": location,
+                        "start_date": start_date,
+                        "level": "AbbVie"
+                    })
+            print(f"  Found {len(jobs)} candidate jobs")
             return jobs
         except Exception as e:
             print(f"  AbbVie scraping failed: {e}")
-            return []
+            return jobs
 
 class EisaiScraper(BaseScraper):
     def __init__(self):
@@ -1472,6 +1965,7 @@ class EisaiScraper(BaseScraper):
             prefix = "/karriere/stellenangebote/stellenanzeigen-deutschland/"
             jobs = []
             seen = set()
+            processed_count = 0
             for a in soup.find_all("a", href=True):
                 href = a["href"]
                 if href.startswith(prefix) and href != prefix:
@@ -1480,16 +1974,27 @@ class EisaiScraper(BaseScraper):
                         continue
                     seen.add(url)
                     title = a.get_text(strip=True)
-                    if not title or len(title) < 5 or "stellenanzeigen" in title.lower():
+                    if not title or len(title) < 3 or "stellenanzeigen" in title.lower():
                         continue
+
+                    if not self._pre_matches_profile(title, "Frankfurt am Main, Deutschland"):
+                        continue
+
+                    start_date = None
+                    if processed_count < self.max_detail_requests:
+                        start_date = self._fetch_page_and_match(
+                            session, url, r'(?:"datePosted"\s*:\s*"(\d{4}-\d{2}-\d{2})"|\b(\d{2}\.\d{2}\.\d{4})\b)', group_index=0, use_raw_html=True
+                        )
+                        processed_count += 1
+
                     jobs.append({
                         "title": title,
                         "url": url,
                         "location": "Frankfurt am Main, Deutschland",
-                        "start_date": datetime.now().strftime("%d.%m.%y"),
+                        "start_date": start_date,
                         "level": "Eisai Deutschland"
                     })
-            print(f"  Found {len(jobs)} jobs")
+            print(f"  Found {len(jobs)} candidate jobs")
             return jobs
         except Exception as e:
             print(f"  Eisai scraping failed: {e}")
@@ -1533,14 +2038,14 @@ SCRAPERS = [
         "Bayer",
         "jobs.bayer.com",
         "/search/?q=&locationsearch=Germany",
-        {"locationsearch": "Germany"},
+        location="Germany",
         locale="de_DE"
     ),
     SuccessFactorsScraper(
         "Boehringer Ingelheim",
         "jobs.boehringer-ingelheim.com",
         "/search/?q=&locationsearch=Germany",
-        {"locationsearch": "Germany"},
+        location="Germany",
         locale="de_DE"
     ),
     WorkdayScraper(
@@ -1595,14 +2100,14 @@ SCRAPERS = [
         "Novo Nordisk",
         "careers.novonordisk.com",
         "/search/?q=&locationsearch=Germany",
-        {"locationsearch": "Germany"},
+        location="Germany",
         locale="de_DE"
     ),
     SuccessFactorsScraper(
         "Astellas",
         "careers.astellas.com",
         "/search/?q=&locationsearch=Germany",
-        {"locationsearch": "Germany"},
+        location="Germany",
         locale="en_US"
     ),
     PhenomScraper(
@@ -1628,7 +2133,7 @@ SCRAPERS = [
         "BioNTech",
         "jobs.biontech.com",
         "/search/?q=&locationsearch=Germany",
-        {"locationsearch": "Germany"},
+        location="Germany",
         locale="de_DE"
     ),
     WorkdayScraper(
@@ -1642,7 +2147,7 @@ SCRAPERS = [
         "Servier",
         "jobs.servier.com",
         "/search/?q=&locationsearch=Germany",
-        {"locationsearch": "Germany"},
+        location="Germany",
         locale="de_DE"
     ),
     EisaiScraper(),
@@ -1652,25 +2157,19 @@ SCRAPERS = [
         "Grünenthal",
         "careers.grunenthal.com",
         "/search/?q=&locationsearch=Germany",
-        {"locationsearch": "Germany"},
+        location="Germany",
         locale="de_DE"
     ),
     SmartRecruitersScraper("Sobi", "sobi"),
 
-    # --- Weitere etablierte Pharmaunternehmen (Bestehende Scraper) ---
+    # --- Weitere etablierte Pharma-/MedTech-Unternehmen (bundesweit, streng gefiltert) ---
     SuccessFactorsScraper(
         "MEDICE", 
         "career.medice-health-family.com", 
-        "/search/?q=&locationsearch=iserlohn&searchResultView=LIST&pageNumber=0&facetFilters=%7B%22sfstd_jobLocation_obj%22%3A%5B%22Iserlohn%22%5D%2C%22cust_businessArea%22%3A%5B%22MEDICE%22%5D%2C%22jobLevel%22%3A%5B%22Berufserfahrene%22%2C%22Team-Leitung%22%5D%7D",
-        {"sfstd_jobLocation_obj": ["Iserlohn"], "cust_businessArea": ["MEDICE"], "jobLevel": ["Berufserfahrene", "Team-Leitung"]},
+        "/search/?q=",
         locale="de_DE"
     ),
-    SuccessFactorsScraper(
-        "Chiesi",
-        "careers.chiesi.com",
-        "/search/?createNewAlert=false&q=&optionsFacetsDD_country=DE",
-        {"optionsFacetsDD_country": ["DE"]}
-    ),
+    # Chiesi bewusst entfernt (aktueller Arbeitgeber; zusätzlich über EXCLUDE_COMPANIES geschützt)
     KadeScraper(),
     TevaScraper(),
     AenovaScraper(),
@@ -1686,7 +2185,7 @@ SCRAPERS = [
         "NextPharma",
         "careers.nextpharma.com",
         "/search/?q=&locationsearch=Germany",
-        {"locationsearch": "Germany"},
+        location="Germany",
         locale="de_DE"
     ),
     AristoScraper()
@@ -1712,17 +2211,20 @@ def send_combined_email_alert(grouped_jobs):
     )
     
     # Text fallback compilation
-    text_content = f"Karriere-Ticker 🚀\n\nHallo,\n\nes wurden {total_jobs} neue Stellenangebote in den letzten {DAYS_WINDOW} Tagen gefunden:\n\n"
+    text_content = f"Karriere-Ticker 🚀 (MSL · Patient Advocacy · Medical & Public Affairs)\n\nHallo,\n\nes wurden {total_jobs} neue passende Stellenangebote in den letzten {DAYS_WINDOW} Tagen gefunden:\n\n"
     
     for company, jobs in grouped_jobs.items():
         if jobs:
             text_content += f"--- {company} ({len(jobs)} neue Stelle/n) ---\n"
             for idx, job in enumerate(jobs, 1):
-                text_content += f"{idx}. {job['title']}\n"
+                cat_prefix = f"[{job['category']}] " if job.get("category") else ""
+                text_content += f"{idx}. {cat_prefix}{job['title']}\n"
                 text_content += f"   📍 {job['location']}"
-                if job.get('level'):
+                if job.get('work_mode'):
+                    text_content += f" | {job['work_mode']}"
+                if job.get('level') and job.get('level') != company:
                     text_content += f" | 💼 {job['level']}"
-                text_content += f"\n   📅 Veröffentlicht: {job['start_date']}\n"
+                text_content += f"\n   📅 Veröffentlicht: {job.get('start_date') or 'Unbekannt'}\n"
                 text_content += f"   🔗 Link: {job['url']}\n\n"
                 
     text_content += "Dein Karriere-Job-Bot"
@@ -1730,7 +2232,7 @@ def send_combined_email_alert(grouped_jobs):
     msg = EmailMessage()
     subject_prefix = "[TEST] " if TEST_RUN else ""
     if total_jobs > 0:
-        msg["Subject"] = f"{subject_prefix}Karriere-Ticker: {total_jobs} neue Stellen gefunden! 🎯"
+        msg["Subject"] = f"{subject_prefix}Karriere-Ticker: {total_jobs} neue MSL/Advocacy-Stellen gefunden! 🎯"
     else:
         msg["Subject"] = f"{subject_prefix}Job-Ticker: Keine neuen Stellen in den letzten {DAYS_WINDOW} Tagen"
         
@@ -1761,12 +2263,21 @@ def send_combined_email_alert(grouped_jobs):
 
 def main():
     print(f"--- Combined Job Bot execution started at {datetime.now()} ---")
-    print(f"Settings: DAYS_WINDOW={DAYS_WINDOW}, TEST_RUN={TEST_RUN}, SEND_EMPTY_REPORTS={SEND_EMPTY_REPORTS}")
+    print(
+        f"Settings: DAYS_WINDOW={DAYS_WINDOW}, TEST_RUN={TEST_RUN}, "
+        f"SEND_EMPTY_REPORTS={SEND_EMPTY_REPORTS}, ENABLE_ROLE_FILTER={ENABLE_ROLE_FILTER}, "
+        f"EXCLUDE_COMPANIES={sorted(EXCLUDE_COMPANIES)}"
+    )
     
-    # Apply automatic retries for HTTP calls
+    # Apply automatic retries for HTTP calls (including polite 429 Retry-After handling)
     from urllib3.util import Retry
     from requests.adapters import HTTPAdapter
-    retries = Retry(total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504])
+    retries = Retry(
+        total=3,
+        backoff_factor=1.5,
+        status_forcelist=[429, 500, 502, 503, 504],
+        respect_retry_after_header=True
+    )
     
     # Resource Management: using context manager to guarantee proper cleanup of connection pool
     with requests.Session() as session:
@@ -1783,31 +2294,82 @@ def main():
         today = date.today()
         
         for scraper in SCRAPERS:
+            if scraper.company_name.lower() in EXCLUDE_COMPANIES:
+                print(f"Skipping excluded company: {scraper.company_name}")
+                continue
+
             print(f"Running scraper for {scraper.company_name}...")
             try:
                 all_jobs = scraper.fetch_jobs(session)
                 
                 new_company_jobs = []
+                seen_urls = set()
+                filtered_out_role = 0
+                filtered_out_loc = 0
+
                 for job in all_jobs:
                     # Security/Input Validation: Validate scraped URL schemes to prevent malicious javascript: redirects
                     job_url = job.get("url", "")
                     if not (job_url.startswith("http://") or job_url.startswith("https://")):
                         print(f"  [Security] Skipping job '{job.get('title')}' due to insecure URL scheme: '{job_url}'")
                         continue
-                        
+
+                    if job_url in seen_urls:
+                        continue
+                    seen_urls.add(job_url)
+
+                    # 1. Location check (Germany / DACH / Field Germany)
+                    if not is_germany_location(job.get("location"), job.get("title")):
+                        filtered_out_loc += 1
+                        continue
+
+                    # 2. Strict Profile Filter (MSL, Patient Advocacy, Medical Affairs, Public Affairs & Policy)
+                    match_info = match_job_profile(job.get("title"), job.get("level"))
+                    if ENABLE_ROLE_FILTER:
+                        if not match_info:
+                            filtered_out_role += 1
+                            continue
+                        job["category"] = match_info["category"]
+                        job["category_key"] = match_info["category_key"]
+                        job["category_priority"] = match_info["category_priority"]
+                    else:
+                        job["category"] = match_info["category"] if match_info else None
+                        job["category_priority"] = match_info["category_priority"] if match_info else 99
+
+                    # 3. Remote / Field prioritization metadata
+                    work_mode_label, remote_rank = detect_work_mode(job.get("location"), job.get("title"))
+                    job["work_mode"] = work_mode_label
+                    job["remote_rank"] = remote_rank
+
+                    # 4. Date check (no fabricated 'today' fallback)
                     pub_date = parse_date(job.get("start_date"))
+                    job["_pub_date_ord"] = pub_date.toordinal() if pub_date else 0
                     
                     if TEST_RUN:
+                        if pub_date:
+                            job["start_date"] = pub_date.strftime("%d.%m.%Y")
                         new_company_jobs.append(job)
                     elif pub_date:
                         delta = (today - pub_date).days
                         if 0 <= delta <= DAYS_WINDOW:
+                            job["start_date"] = pub_date.strftime("%d.%m.%Y")
                             new_company_jobs.append(job)
-                            print(f"  Match: [NEW] {job['title']} (posted {delta} days ago, {job['start_date']})")
+                            mode_tag = f" | {work_mode_label}" if work_mode_label else ""
+                            print(f"  Match: [{job.get('category')}] {job['title']}{mode_tag} (posted {delta}d ago, {job['start_date']})")
+                    elif INCLUDE_UNDATED_JOBS:
+                        job["start_date"] = "Unbekannt"
+                        new_company_jobs.append(job)
                     else:
-                        print(f"  Warning: Skipping job '{job['title']}' due to unparseable date '{job.get('start_date')}'")
-                        
+                        print(f"  Info: Skipping matched job '{job['title']}' due to missing/unparseable date '{job.get('start_date')}'")
+
+                if filtered_out_role or filtered_out_loc:
+                    print(f"  Filtered out: {filtered_out_role} off-profile, {filtered_out_loc} non-Germany")
+
                 if new_company_jobs:
+                    # Prioritize Remote/Home-Office -> Field/Regional -> Category (MSL/Advocacy first) -> Newest date
+                    new_company_jobs.sort(
+                        key=lambda j: (j.get("remote_rank", 2), j.get("category_priority", 99), -j.get("_pub_date_ord", 0))
+                    )
                     grouped_jobs[scraper.company_name] = new_company_jobs
                     total_new_jobs += len(new_company_jobs)
                     
