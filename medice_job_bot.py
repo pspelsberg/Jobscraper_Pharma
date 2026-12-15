@@ -10,7 +10,7 @@ import base64
 import json
 from datetime import datetime, date, timedelta
 from email.message import EmailMessage
-from urllib.parse import quote_plus, urlencode, urljoin, urlsplit, urlunsplit, parse_qsl
+from urllib.parse import quote_plus, unquote, urlencode, urljoin, urlsplit, urlunsplit, parse_qsl
 import xml.etree.ElementTree as ET
 import requests
 from bs4 import BeautifulSoup
@@ -251,35 +251,90 @@ NEGATIVE_LEVEL_PATTERNS = [
 ]
 
 GERMANY_POSITIVE_PATTERN = re.compile(
-    r"\b(?:germany|deutschland|dach|deu|bundesweit|deutschlandweit|"
-    r"norddeutschland|süddeutschland|ostdeutschland|westdeutschland|"
-    r"nrw|nordrhein|bayern|bavaria|baden-württemberg|hessen|hesse|"
-    r"niedersachsen|sachsen|saxony|rheinland|saarland|schleswig|"
-    r"brandenburg|thüringen|mecklenburg|berlin|münchen|munich|"
-    r"hamburg|frankfurt|köln|cologne|düsseldorf|stuttgart|hannover|"
-    r"bremen|leipzig|dresden|nürnberg|nuremberg|mainz|mannheim|"
-    r"heidelberg|freiburg|karlsruhe|essen|dortmund|bochum|münster|"
-    r"bonn|wiesbaden|darmstadt|ingelheim|leverkusen|wuppertal|ulm|"
-    r"biberach|penzberg|grenzach|marburg|monheim|iserlohn|neuss|"
-    r"bad\s+homburg|alzey|schwabenheim|aachen|kiel|rostock|augsburg|"
-    r"kempten|osnabrück|oldenburg|trier|saarbrücken|bielefeld|erlangen|"
-    r"regensburg|würzburg|göttingen|kassel|braunschweig|magdeburg|"
-    r"halle|erfurt|jena|potsdam|lübeck|flensburg|koblenz|gießen|schwerin)\b",
+    r"\b(?:germany|deutschland|allemagne|alemania|dach|d-a-ch|deu|bundesweit|deutschlandweit|"
+    r"norddeutschland|süddeutschland|ostdeutschland|westdeutschland|mitteldeutschland|"
+    r"nrw|nordrhein-?westfalen|nordrhein|bayern|bavaria|baden-?württemberg|baden-?wuerttemberg|"
+    r"hessen|hesse|niedersachsen|lower\s+saxony|sachsen-?anhalt|sachsen|saxony|"
+    r"rheinland-?pfalz|rheinland|saarland|schleswig-?holstein|schleswig|"
+    r"brandenburg|thüringen|thueringen|thuringia|mecklenburg-?vorpommern|mecklenburg|"
+    r"berlin|münchen|muenchen|munich|hamburg|frankfurt|köln|koeln|cologne|"
+    r"düsseldorf|duesseldorf|stuttgart|hannover|hanover|bremen|leipzig|dresden|"
+    r"nürnberg|nuernberg|nuremberg|mainz|mannheim|heidelberg|freiburg|karlsruhe|"
+    r"essen|dortmund|bochum|münster|muenster|bonn|wiesbaden|darmstadt|ingelheim|"
+    r"leverkusen|wuppertal|ulm|neu-?ulm|biberach|penzberg|grenzach|wyhlen|marburg|"
+    r"monheim|iserlohn|neuss|bad\s+homburg|bad\s+vilbel|bad\s+soden|bad\s+aibling|"
+    r"alzey|schwabenheim|aachen|kiel|rostock|augsburg|kempten|osnabrück|osnabrueck|"
+    r"oldenburg|trier|saarbrücken|saarbruecken|bielefeld|erlangen|regensburg|"
+    r"würzburg|wuerzburg|göttingen|goettingen|kassel|braunschweig|magdeburg|"
+    r"halle|erfurt|jena|weimar|potsdam|lübeck|luebeck|flensburg|koblenz|gießen|giessen|"
+    r"schwerin|holzkirchen|planegg|martinsried|gräfelfing|graefelfing|"
+    r"unterschleißheim|unterschleissheim|ismaning|haar|garching|starnberg|"
+    r"neu-?isenburg|eschborn|dreieich|langen|offenbach|hanau|kronberg|oberursel|"
+    r"weiterstadt|ludwigshafen|springe|melsungen|ratingen|langenfeld|erkrath|"
+    r"krefeld|mönchengladbach|moenchengladbach|solingen|remscheid|duisburg|"
+    r"oberhausen|gelsenkirchen|hagen|paderborn|gütersloh|guetersloh|siegen|"
+    r"ingolstadt|passau|bamberg|bayreuth|fürth|fuerth|aschaffenburg|heilbronn|"
+    r"reutlingen|tübingen|tuebingen|esslingen|ludwigsburg|böblingen|boeblingen|"
+    r"sindelfingen|konstanz|ravensburg|pforzheim|wolfsburg|hildesheim|celle|"
+    r"lüneburg|lueneburg|bremerhaven|chemnitz|zwickau|dessau|cottbus|hennigsdorf|"
+    r"oranienburg|norderstedt|wedel|neumünster|neumuenster|laupheim|tittmoning|"
+    r"illertissen|walldorf|bensheim|offenburg|lörrach|loerrach|baden-?baden|"
+    r"kaiserslautern|speyer|worms|wetzlar|fulda|dinslaken|moers|wesel|hilden|mettmann)\b",
+    re.I,
+)
+
+GERMANY_COUNTRY_PATTERN = re.compile(
+    r"\b(?:germany|deutschland|allemagne|alemania|dach|d-a-ch|deu|bundesweit|deutschlandweit|"
+    r"norddeutschland|süddeutschland|ostdeutschland|westdeutschland|mitteldeutschland)\b",
+    re.I,
+)
+
+US_DELAWARE_CITIES_PATTERN = re.compile(
+    r"\b(?:wilmington|newark|dover|middletown|smyrna|milford|seaford|georgetown|lewes|rehoboth|delaware)\b",
     re.I,
 )
 
 FOREIGN_LOCATION_PATTERN = re.compile(
-    r"(?:\b(?:united\s+states|u\.s\.a?\.|usa|united\s+kingdom|england|scotland|wales|"
-    r"switzerland|schweiz|suisse|zurich|zürich|basel|geneva|zug|france|paris|lyon|"
-    r"spain|madrid|barcelona|italy|milano|milan|rome|roma|netherlands|amsterdam|"
-    r"belgium|brussels|poland|warsaw|canada|toronto|india|bangalore|hyderabad|mumbai|kolkata|west\s+bengal|"
-    r"china|shanghai|beijing|shenyang|liaoning|guangzhou|shenzhen|japan|tokyo|osaka|singapore|australia|sydney|melbourne|"
-    r"brazil|mexico|ireland|dublin|sweden|stockholm|denmark|copenhagen|hørsholm|ballerup|norway|oslo|"
-    r"austria|österreich|vienna|wien|czech|prague|hungary|budapest|portugal|lisbon|"
-    r"israel|korea|seoul|taiwan|south\s+africa|argentina|colombia|chile|turkey|greece|finland|"
-    r"mea|apac|latam|middle\s+east|latin\s+america|north\s+america)\b|"
-    r",\s*(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|"
-    r"MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC)\b)",
+    r"(?:\b(?:united\s+states|u\.s\.a?\.|usa|united\s+kingdom|great\s+britain|england|scotland|wales|"
+    r"london|cambridge|oxford|manchester|edinburgh|maidenhead|uxbridge|reading|hatfield|welwyn|macclesfield|"
+    r"switzerland|schweiz|suisse|zurich|zürich|basel|geneva|genève|zug|lachen|allschwil|rotkreuz|baar|bern|lausanne|sisseln|kirchberg|schlieren|visp|kaiseraugst|"
+    r"france|frankreich|paris|lyon|marseille|toulouse|lille|nice|strasbourg|courbevoie|rueil-malmaison|boulogne-billancourt|neuilly-sur-seine|"
+    r"spain|spanien|madrid|barcelona|valencia|seville|bilbao|malaga|"
+    r"italy|italien|milano|milan|rome|roma|bologna|turin|torino|naples|florence|parma|kalabrien|sizilien|sicily|calabria|"
+    r"netherlands|niederlande|holland|amsterdam|rotterdam|utrecht|leiden|haarlem|eindhoven|hoofddorp|"
+    r"belgium|belgien|brussels|bruxelles|antwerp|ghent|mechelen|wavre|beerse|"
+    r"poland|polen|warsaw|warszawa|krakow|kraków|gdansk|wroclaw|poznan|lodz|"
+    r"latvia|lettland|riga|rīga|lithuania|litauen|vilnius|estonia|estland|tallinn|"
+    r"romania|rumänien|bucharest|bulgaria|bulgarien|sofia|slovakia|slowakei|bratislava|"
+    r"croatia|kroatien|zagreb|slovenia|slowenien|ljubljana|serbia|serbien|belgrade|ukraine|kyiv|kiev|russia|moscow|belarus|moldova|cyprus|malta|luxembourg|luxemburg|iceland|"
+    r"canada|toronto|montreal|vancouver|mississauga|ottawa|calgary|"
+    r"india|bangalore|bengaluru|hyderabad|mumbai|kolkata|west\s+bengal|pune|chennai|gurugram|noida|new\s+delhi|ahmedabad|"
+    r"china|shanghai|beijing|chengdu|sichuan|shenyang|liaoning|guangzhou|guangdong|shenzhen|nanjing|jiangsu|wuhan|hubei|hangzhou|zhejiang|jinan|shandong|suzhou|tianjin|chongqing|qingdao|dalian|changsha|hunan|zhengzhou|henan|xiamen|fuzhou|fujian|harbin|hefei|anhui|kunming|yunnan|xi'an|shaanxi|hong\s+kong|macau|"
+    r"japan|tokyo|osaka|nagoya|kyoto|yokohama|fukuoka|sapporo|kobe|chiyoda|"
+    r"singapore|australia|sydney|melbourne|brisbane|perth|adelaide|macquarie\s+park|new\s+south\s+wales|new\s+zealand|auckland|"
+    r"brazil|brasil|sao\s+paulo|são\s+paulo|rio\s+de\s+janeiro|mexico|puerto\s+rico|costa\s+rica|panama|peru|lima|ecuador|uruguay|"
+    r"ireland|irland|dublin|cork|galway|limerick|"
+    r"sweden|schweden|stockholm|gothenburg|malmö|malmo|uppsala|södertälje|"
+    r"denmark|dänemark|copenhagen|kopenhagen|hørsholm|ballerup|bagsværd|måløv|kalundborg|aarhus|"
+    r"norway|norwegen|oslo|finland|finnland|helsinki|espoo|tampere|"
+    r"austria|österreich|vienna|wien|graz|linz|salzburg|innsbruck|kundl|"
+    r"czech|czechia|tschechien|prague|praha|hungary|ungarn|budapest|portugal|lisbon|porto|"
+    r"israel|tel\s+aviv|korea|seoul|busan|taiwan|taipei|south\s+africa|johannesburg|cape\s+town|"
+    r"argentina|buenos\s+aires|colombia|bogota|chile|santiago|turkey|türkei|istanbul|ankara|greece|griechenland|athens|"
+    r"egypt|cairo|saudi\s+arabia|riyadh|united\s+arab\s+emirates|uae|dubai|abu\s+dhabi|qatar|kuwait|morocco|jordan|"
+    r"indonesia|jakarta|philippines|manila|thailand|bangkok|vietnam|malaysia|kuala\s+lumpur|"
+    r"texas|california|new\s+jersey|new\s+york|pennsylvania|massachusetts|illinois|florida|georgia|north\s+carolina|maryland|virginia|ohio|michigan|minnesota|arizona|washington|colorado|connecticut|indiana|tennessee|delaware|"
+    r"mea|apac|latam|nordics|benelux|middle\s+east|latin\s+america|north\s+america)\b|"
+    r",\s*(?:AL|AK|AZ|AR|CA|CO|CT|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|"
+    r"MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC|"
+    r"UK|GB|US|CH|AT|FR|IT|ES|NL|BE|PL|LV|LT|EE|RO|BG|CZ|SK|HU|HR|SI|RS|DK|SE|NO|FI|IE|PT|GR|TR|IL|AU|NZ|CA|BR|MX|IN|CN|JP|SG|KR|TW|HK|ZA|AE|SA|EG|ID|PH|TH|VN|MY|CO|AR|CL|PE)\b)",
+    re.I,
+)
+
+GENERIC_LOCATION_PATTERN = re.compile(
+    r"^(?:remote|home[\s-]?office|homeoffice|home[\s-]?based|field[\s-]?based|field|"
+    r"virtual|hybrid|flexible|n/?a|unknown|unbekannt|multiple\s+locations?|"
+    r"\d+\s+locations?|remote\s*[-–/]\s*(?:field|home|hybrid)?)$",
     re.I,
 )
 
@@ -331,30 +386,62 @@ def match_job_profile(title, level=None):
     return None
 
 
-def is_germany_location(location, title=""):
+US_FOREIGN_OVERRIDE_PATTERN = re.compile(
+    r"(?:\b(?:united\s+states|u\.s\.a?\.|usa|canada|australia|united\s+kingdom|england|scotland|wales)\b|"
+    r",\s*(?:AL|AK|AZ|AR|CA|CO|CT|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|"
+    r"MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC)\b)",
+    re.I,
+)
+
+GERMANY_ISO_SUFFIX_PATTERN = re.compile(r"(?:,\s*DE(?:\s*,\s*\d{5}|\s*$|\s*\+|\b)|\bDE-\d{5}\b|^DE\s*[-–/,])")
+
+
+def is_germany_location(location, title="", allow_generic=True):
     """
-    Validates that a job is located in Germany / DACH / Field Germany
-    and rejects non-German international postings (e.g. US/UK/CH-only).
+    Strictly validates that a job is located in Germany / DACH / Field Germany.
+    Uses an allowlist-first policy: concrete non-German cities/countries (e.g. Latvia,
+    Chengdu/Sichuan, Warsaw, Delaware US) are rejected even if not explicitly blacklisted.
     """
     loc_str = str(location or "").strip()
     title_str = str(title or "").strip()
-    combined = f"{loc_str} {title_str}"
 
-    # Explicitly mentions Germany / German city / German region / DACH -> accept
-    if GERMANY_POSITIVE_PATTERN.search(loc_str):
-        return True
-
-    # Location clearly specifies a foreign country/US state without Germany -> reject
-    if loc_str and FOREIGN_LOCATION_PATTERN.search(loc_str):
-        # Allow only if title explicitly specifies Germany/DACH
-        return bool(GERMANY_POSITIVE_PATTERN.search(title_str))
-
-    # If location is generic/empty (e.g. "Remote" or "Field based"), check title for foreign country
-    if FOREIGN_LOCATION_PATTERN.search(title_str) and not GERMANY_POSITIVE_PATTERN.search(title_str):
+    # Reject US Delaware cities like "Wilmington, DE" unless Germany is explicitly stated
+    if loc_str and US_DELAWARE_CITIES_PATTERN.search(loc_str) and not GERMANY_COUNTRY_PATTERN.search(loc_str):
         return False
 
-    # Otherwise allow (scraper already filtered for Germany)
-    return True
+    # Reject US/UK/CA/AU city-name collisions (e.g. "Hamburg, NY", "Berlin, NH", "Hanover, MD")
+    if loc_str and US_FOREIGN_OVERRIDE_PATTERN.search(loc_str) and not GERMANY_COUNTRY_PATTERN.search(loc_str):
+        return bool(GERMANY_COUNTRY_PATTERN.search(title_str))
+
+    # 1. Explicitly mentions Germany / German city / German region / DACH in location
+    if loc_str and GERMANY_POSITIVE_PATTERN.search(loc_str):
+        return True
+
+    # 2. Explicit ", DE" country code (e.g. "Bruckmühl, DE") not matching foreign/Delaware
+    if (
+        loc_str
+        and GERMANY_ISO_SUFFIX_PATTERN.search(loc_str)
+        and not US_DELAWARE_CITIES_PATTERN.search(loc_str)
+        and not FOREIGN_LOCATION_PATTERN.search(loc_str)
+    ):
+        return True
+
+    # 3. Location clearly specifies a foreign country/region/city without Germany -> reject
+    if loc_str and FOREIGN_LOCATION_PATTERN.search(loc_str):
+        return bool(GERMANY_COUNTRY_PATTERN.search(title_str))
+
+    # 4. Generic/empty location (e.g. "Remote", "Field based", "2 Locations")
+    if not loc_str or GENERIC_LOCATION_PATTERN.match(loc_str):
+        if FOREIGN_LOCATION_PATTERN.search(title_str) and not GERMANY_POSITIVE_PATTERN.search(title_str):
+            return False
+        if GERMANY_POSITIVE_PATTERN.search(title_str):
+            return True
+        return bool(allow_generic)
+
+    # 5. Concrete unrecognized location (not Germany, not generic) -> reject unless title explicitly says Germany/DACH
+    if GERMANY_COUNTRY_PATTERN.search(title_str) and not FOREIGN_LOCATION_PATTERN.search(title_str):
+        return True
+    return False
 
 
 def detect_work_mode(location, title=""):
@@ -880,14 +967,14 @@ class BaseScraper:
     def fetch_jobs(self, session):
         raise NotImplementedError("Each scraper must implement fetch_jobs")
 
-    def _pre_matches_profile(self, title, location="", level=None):
+    def _pre_matches_profile(self, title, location="", level=None, allow_generic=True):
         """
         Fast pre-filter before expensive detail page requests.
         When ENABLE_ROLE_FILTER is active, only matching Germany/DACH roles trigger detail fetches.
         """
         if not title:
             return False
-        if not is_germany_location(location, title):
+        if not is_germany_location(location, title, allow_generic=allow_generic):
             return False
         if ENABLE_ROLE_FILTER:
             return match_job_profile(title, level) is not None
@@ -993,7 +1080,14 @@ class SuccessFactorsScraper(BaseScraper):
                         location = res.get("jobLocationShort")
                         if isinstance(location, list):
                             location = ", ".join(location)
-                        location = location or "Deutschland"
+                        country_val = res.get("country")
+                        if isinstance(country_val, list):
+                            country_val = ", ".join(str(c) for c in country_val if c)
+                        if country_val and country_val not in (location or ""):
+                            location = f"{location}, {country_val}" if location else str(country_val)
+                        location = (location or "").strip()
+                        if not location and self.payload_filters.get("cust_country") == ["Deutschland"]:
+                            location = "Deutschland"
                         start_date = res.get("unifiedStandardStart")
                         job_url = f"https://{self.domain}/job/{url_title}/{job_id}-{locale}"
                         
@@ -1074,17 +1168,39 @@ class SuccessFactorsScraper(BaseScraper):
                         continue
                     seen.add(url)
                     
-                    parent_card = link.find_parent(class_=re.compile(r"jobCard|card|row|item|tile|sub-section", re.I)) or link.parent.parent
-                    card_text = parent_card.get_text(" ", strip=True) if parent_card else ""
-                    
-                    loc = "Deutschland"
-                    if "Location" in card_text:
-                        m_loc = re.search(r'Location\s*([^,\n\r]+(?:,\s*[^,\n\r]+)?)', card_text)
-                        if m_loc:
-                            loc = m_loc.group(1).strip()
+                    parent_card = None
+                    for anc in link.parents:
+                        anc_cls = " ".join(anc.get("class") or [])
+                        if anc_cls and re.search(r"\b(?:sub-section|job-row|job-tile-cell|job-tile|jobCard|data-row)\b", anc_cls, re.I):
+                            parent_card = anc
+                            break
+                    if not parent_card:
+                        parent_card = link.find_parent(["tr", "article", "li"]) or link.parent.parent
+                    card_text = parent_card.get_text(" | ", strip=True) if parent_card else ""
+
+                    loc = ""
+                    m_loc = re.search(
+                        r"(?:Office\s+)?(?:Location|Standort|Lieu|Ubicaci[oó]n|Sede)\s*(?:\|\s*)?([^|\n\r]+)",
+                        card_text,
+                        re.I,
+                    )
+                    if m_loc:
+                        loc = m_loc.group(1).strip()
+                    else:
+                        loc_el = parent_card.find(class_=re.compile(r"location|colLocation", re.I)) if parent_card else None
+                        if loc_el:
+                            loc = loc_el.get_text(" ", strip=True)
+                    if not loc:
+                        # Infer city from SuccessFactors URL slug (/job/City-Title/ID/) when card lacks location text
+                        m_slug = re.search(r"/job/([^/]+)/", url)
+                        if m_slug:
+                            slug_city = unquote(m_slug.group(1)).split("-")[0].strip()
+                            if slug_city and len(slug_city) >= 3:
+                                loc = slug_city
 
                     # Pre-filter BEFORE fetching detail page for date!
-                    if not self._pre_matches_profile(title, loc):
+                    allow_gen = bool(self.payload_filters.get("cust_country") == ["Deutschland"])
+                    if not self._pre_matches_profile(title, loc, allow_generic=allow_gen):
                         continue
 
                     date_match = re.search(r"\b(\d{2}\.\d{2}\.\d{2,4})\b", card_text)
@@ -1221,12 +1337,12 @@ class TalentBrewScraper(BaseScraper):
                     location = self.display
                     loc_tag = a.find(class_=re.compile("job-location|location", re.I))
                     if loc_tag:
-                        location = loc_tag.get_text(strip=True).replace("Standort:", "").strip()
+                        location = re.sub(r"^(?:Standort|Location)\s*:\s*", "", loc_tag.get_text(strip=True), flags=re.I).strip()
                         
                     category = self.company_name
                     cat_tag = a.find(class_=re.compile("job-category|category", re.I))
                     if cat_tag:
-                        category = cat_tag.get_text(strip=True).replace("Kategorie:", "").strip()
+                        category = re.sub(r"^(?:Kategorie|Category)\s*:\s*", "", cat_tag.get_text(strip=True), flags=re.I).strip()
 
                     # Pre-filter BEFORE fetching individual job detail pages!
                     if not self._pre_matches_profile(title, location, category):
@@ -1381,7 +1497,7 @@ class WorkdayScraper(BaseScraper):
             r.raise_for_status()
             return r.json()
 
-        def process_postings(raw_postings):
+        def process_postings(raw_postings, trusted_germany=True):
             nonlocal detail_fetches
             for posting in raw_postings:
                 title = posting.get("title")
@@ -1390,10 +1506,10 @@ class WorkdayScraper(BaseScraper):
                     continue
                 seen_paths.add(path)
                 posted_date = posting.get("postedOn")
-                location = posting.get("locationsText") or "Deutschland"
+                location = posting.get("locationsText") or ("Deutschland" if trusted_germany else "")
 
                 # Pre-filter BEFORE fetching detail page for missing date
-                if not self._pre_matches_profile(title, location):
+                if not self._pre_matches_profile(title, location, allow_generic=trusted_germany):
                     continue
 
                 if not posted_date and detail_fetches < self.max_detail_requests:
@@ -1417,23 +1533,24 @@ class WorkdayScraper(BaseScraper):
                 })
 
         try:
-            # First request: if no facet configured, query with search_text ("Germany") once!
-            # Many Pharma/Biotech DE portals have <= 20 Germany jobs, completing in 1 single request.
+            # First request: if no facet configured, probe with search_text ("Germany") to discover Germany country facet.
+            # Only process unfiltered probe postings if NO country facet exists on this Workday tenant.
             if not active_facets:
                 first_data = query_workday(self.search_text, {}, offset=0)
-                process_postings(first_data.get("jobPostings", []))
                 discovered = self._discover_germany_facet(first_data.get("facets"))
                 if discovered:
                     active_facets = discovered
-                elif first_data.get("total", 0) <= self.limit:
-                    print(f"  Found {len(jobs)} candidate jobs")
-                    return jobs
+                else:
+                    process_postings(first_data.get("jobPostings", []), trusted_germany=False)
+                    if first_data.get("total", 0) <= self.limit:
+                        print(f"  Found {len(jobs)} candidate jobs")
+                        return jobs
 
             if active_facets:
                 # Germany facet is active: first check total Germany jobs (many pharma DE portals have <60 total jobs!)
                 base_data = query_workday("", active_facets, offset=0)
                 total_de = base_data.get("total", 0)
-                process_postings(base_data.get("jobPostings", []))
+                process_postings(base_data.get("jobPostings", []), trusted_germany=True)
                 if total_de <= 60:
                     # Paginate all Germany jobs directly (catches 100% of German & English titles)
                     offset = self.limit
@@ -1442,18 +1559,18 @@ class WorkdayScraper(BaseScraper):
                         postings = page_data.get("jobPostings", [])
                         if not postings:
                             break
-                        process_postings(postings)
+                        process_postings(postings, trusted_germany=True)
                         offset += self.limit
                 else:
                     # Large Germany portal (>60 jobs): run targeted profile keyword queries within Germany
                     for kw in ("Medical", "MSL", "Patient", "Affairs"):
                         kw_data = query_workday(kw, active_facets, offset=0)
-                        process_postings(kw_data.get("jobPostings", []))
+                        process_postings(kw_data.get("jobPostings", []), trusted_germany=True)
                         if kw_data.get("total", 0) > self.limit:
                             kw_data2 = query_workday(kw, active_facets, offset=self.limit)
-                            process_postings(kw_data2.get("jobPostings", []))
+                            process_postings(kw_data2.get("jobPostings", []), trusted_germany=True)
             else:
-                # No country facet discovered & >20 matches: run targeted Germany + keyword queries
+                # No country facet discovered & >20 matches: run targeted Germany + keyword queries (strict location check)
                 search_terms = (
                     ("Medical Germany", "MSL Germany", "Patient Germany", "Affairs Germany")
                     if ENABLE_ROLE_FILTER
@@ -1461,7 +1578,7 @@ class WorkdayScraper(BaseScraper):
                 )
                 for term in search_terms:
                     data = query_workday(term, {}, offset=0)
-                    process_postings(data.get("jobPostings", []))
+                    process_postings(data.get("jobPostings", []), trusted_germany=False)
 
             print(f"  Found {len(jobs)} candidate jobs")
             return jobs
@@ -1492,14 +1609,21 @@ class PhenomScraper(BaseScraper):
         jobs = []
         seen = set()
 
-        # Run targeted Germany + role keyword queries so MSL / Medical / Advocacy jobs aren't buried
+        # Always enforce Phenom's server-side country filter (qcountry=Germany)
+        country_base = add_query_param(self.base_url, "qcountry", "Germany")
+        # Remove any stale keywords=Germany from base URL so we can query cleanly
+        parts = urlsplit(country_base)
+        clean_params = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "keywords"]
+        country_base = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(clean_params), parts.fragment))
+
+        # Run targeted role keyword queries within Germany (+ empty query so <=30 DE jobs are covered 100%)
         if ENABLE_ROLE_FILTER:
-            query_urls = [
-                add_query_param(self.base_url, "keywords", f"{kw} Germany")
+            query_urls = [country_base] + [
+                add_query_param(country_base, "keywords", kw)
                 for kw in ("Medical", "MSL", "Patient", "Affairs")
             ]
         else:
-            query_urls = [self.base_url]
+            query_urls = [country_base]
 
         for q_url in query_urls:
             for offset in self.max_offsets:
@@ -1517,16 +1641,29 @@ class PhenomScraper(BaseScraper):
                     for j in raw_jobs:
                         title = j.get("title")
                         job_seq = j.get("jobSeqNo")
-                        country = j.get("country")
-                        location = j.get("location") or j.get("city") or "Deutschland"
+                        country = (j.get("country") or "").strip()
+                        multi_locs = j.get("multi_location") or []
+                        if isinstance(multi_locs, str):
+                            multi_locs = [multi_locs]
+                        location = j.get("location") or j.get("city") or ""
                         posted_date = j.get("postedDate")
-                        
+
+                        # Strictly validate country when Phenom provides it (never accept e.g. country="Latvia")
                         is_germany = False
-                        if country and country.lower() in ["germany", "deutschland", "de"]:
-                            is_germany = True
-                        elif is_germany_location(location, title or ""):
-                            is_germany = True
-                            
+                        if country:
+                            if country.lower() in ("germany", "deutschland", "de"):
+                                is_germany = True
+                            elif any(GERMANY_COUNTRY_PATTERN.search(str(ml)) for ml in multi_locs):
+                                is_germany = True
+                                de_loc = next((str(ml) for ml in multi_locs if GERMANY_COUNTRY_PATTERN.search(str(ml))), None)
+                                if de_loc:
+                                    location = de_loc
+                        else:
+                            is_germany = is_germany_location(location, title or "", allow_generic=False)
+
+                        if not location and is_germany:
+                            location = "Deutschland"
+
                         if is_germany and title and job_seq:
                             if job_seq in seen:
                                 continue
@@ -2049,8 +2186,16 @@ class JibeScraper(BaseScraper):
                 title = doc.get("title")
                 slug = doc.get("slug")
                 if title and slug:
+                    country_code = (doc.get("country_code") or "").strip().upper()
+                    country_name = (doc.get("country") or "").strip().lower()
+                    if country_code and country_code != "DE":
+                        continue
+                    if country_name and country_name not in ("germany", "deutschland", "de"):
+                        continue
                     url = f"https://{self.domain}/jobs/{slug}"
-                    loc = doc.get("full_location") or doc.get("city") or "Deutschland"
+                    loc = doc.get("full_location") or doc.get("city") or ""
+                    if not loc and (country_code == "DE" or country_name in ("germany", "deutschland")):
+                        loc = "Deutschland"
                     posted = doc.get("create_date") or doc.get("posted_date")
                     jobs.append({
                         "title": title,
@@ -2067,11 +2212,12 @@ class JibeScraper(BaseScraper):
 
 class AbbVieScraper(BaseScraper):
     def __init__(self):
-        super().__init__("AbbVie", "https://careers.abbvie.com/en/jobs?location=Germany")
+        # AbbVie uses Attrax query params ln=Germany&li=DE (location=Germany is ignored by the portal!)
+        super().__init__("AbbVie", "https://careers.abbvie.com/en/jobs?ln=Germany&li=DE")
 
     def fetch_jobs(self, session):
         print(f"[{self.company_name}] Scraping AbbVie careers...")
-        queries = ("Medical", "MSL", "Patient", "Affairs", "Policy") if ENABLE_ROLE_FILTER else ("",)
+        queries = ("", "Medical", "MSL", "Patient", "Affairs", "Policy") if ENABLE_ROLE_FILTER else ("",)
         jobs = []
         seen = set()
         processed_count = 0
@@ -2080,6 +2226,7 @@ class AbbVieScraper(BaseScraper):
                 url_q = add_query_param(self.base_url, "q", q) if q else self.base_url
                 r = session.get(url_q, timeout=15)
                 r.raise_for_status()
+                r.encoding = "utf-8"
                 soup = BeautifulSoup(r.text, "html.parser")
                 job_links = soup.find_all("a", href=re.compile(r"/en/job/"))
                 for link in job_links:
@@ -2087,20 +2234,32 @@ class AbbVieScraper(BaseScraper):
                     url = f"https://careers.abbvie.com{href}" if href.startswith("/") else href
                     if url in seen:
                         continue
-                    seen.add(url)
                     title = link.get_text(strip=True)
                     if not title or title.lower() in ["learn more", "apply"] or len(title) < 3:
                         continue
-                    
-                    card = link.find_parent(class_=re.compile(r"card|job", re.I)) or link.parent.parent
-                    location = "Deutschland"
+                    seen.add(url)
+
+                    # Match the exact individual Attrax vacancy tile (not the outer list container!)
+                    card = link.find_parent(class_=re.compile(r"\battrax-vacancy-tile\b", re.I))
+                    if not card:
+                        card = link.find_parent(["article", "li"]) or link.parent
+                    card_classes = " ".join(card.get("class") or []) if card else ""
+                    is_germany_tile = "attrax-vacancy-tile--germany" in card_classes.lower()
+
+                    location = ""
                     if card:
                         card_text = card.get_text(" | ", strip=True)
-                        m_loc = re.search(r'Location\s*\|\s*([^|]+)', card_text)
+                        m_loc = re.search(r"Location\s*\|\s*([^|]+)", card_text)
                         if m_loc:
                             location = m_loc.group(1).strip()
 
-                    if not self._pre_matches_profile(title, location):
+                    if is_germany_tile:
+                        if not location:
+                            location = "Deutschland"
+                        elif not GERMANY_COUNTRY_PATTERN.search(location):
+                            location = f"{location}, Deutschland"
+
+                    if not self._pre_matches_profile(title, location, allow_generic=is_germany_tile):
                         continue
 
                     start_date = None
@@ -2256,10 +2415,10 @@ class TeamtailorRssScraper(BaseScraper):
                         if val not in loc_parts:
                             loc_parts.append(val)
                 remote_status = (item.findtext("remoteStatus") or "").strip()
-                location = ", ".join(loc_parts) if loc_parts else "Deutschland"
+                location = ", ".join(loc_parts)
                 if remote_status.lower() == "fully" and "remote" not in location.lower():
-                    location = f"{location} (Remote)"
-                if not is_germany_location(location, title):
+                    location = f"{location} (Remote)" if location else "Remote"
+                if not is_germany_location(location, title, allow_generic=False):
                     continue
                 jobs.append({
                     "title": title,
@@ -2542,7 +2701,7 @@ SCRAPERS = [
     NovartisScraper(),
     AstraZenecaScraper(),
     WorkdayScraper("Bayer", "bayer.wd103.myworkdayjobs.com", "bayer", "Bayer_External_Career_Site", search_text="Germany"),
-    PhenomScraper("MSD", "https://jobs.msd.com/gb/en/search-results?keywords=Germany", "https://jobs.msd.com/gb/en/job"),
+    PhenomScraper("MSD", "https://jobs.msd.com/gb/en/search-results?qcountry=Germany", "https://jobs.msd.com/gb/en/job"),
     AbbVieScraper(),
     WorkdayScraper("BMS", "bristolmyerssquibb.wd5.myworkdayjobs.com", "bristolmyerssquibb", "BMS", search_text="Germany"),
     JNJScraper(),
@@ -2552,18 +2711,18 @@ SCRAPERS = [
     TalentBrewScraper("Takeda", "jobs.takeda.com", "/search-jobs/Germany/1113/2/2921044/51x5/10x5/50/2", "2921044", "2", "50", "Germany"),
     WorkdayScraper("Eli Lilly", "lilly.wd115.myworkdayjobs.com", "lilly", "LLY", search_text="Germany"),
     MerckScraper(),
-    PhenomScraper("GSK", "https://jobs.gsk.com/gb/en/search-results?keywords=Germany", "https://jobs.gsk.com/gb/en/job"),
+    PhenomScraper("GSK", "https://jobs.gsk.com/gb/en/search-results?qcountry=Germany", "https://jobs.gsk.com/gb/en/job"),
     WorkdayScraper("argenx", "argenx.wd3.myworkdayjobs.com", "argenx", "External_Careers", search_text="Germany"),
     BioMarinScraper(),
     RegeneronScraper(),
     WorkdayScraper("Amgen", "amgen.wd1.myworkdayjobs.com", "amgen", "Careers", search_text="Germany", applied_facets={"LocationCountry": ["dcc5b7608d8644b3a93716604e78e995"]}),
-    PhenomScraper("Genmab", "https://careers.genmab.com/global/en/search-results?keywords=Germany", "https://careers.genmab.com/global/en/job"),
+    PhenomScraper("Genmab", "https://careers.genmab.com/global/en/search-results?qcountry=Germany", "https://careers.genmab.com/global/en/job"),
     SuccessFactorsScraper("Daiichi Sankyo", "careers.daiichisankyo.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="en_US"),
     WorkdayScraper("BeOne", "beone.wd5.myworkdayjobs.com", "beone", "BeOne_Careers", search_text="Germany"),
     SuccessFactorsScraper("Novo Nordisk", "careers.novonordisk.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="de_DE"),
     SuccessFactorsScraper("Astellas", "careers.astellas.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="en_US"),
     WorkdayScraper("Gilead", "gilead.wd1.myworkdayjobs.com", "gilead", "gileadcareers", search_text="Germany"),
-    PhenomScraper("UCB", "https://careers.ucb.com/global/en/search-results?keywords=Germany", "https://careers.ucb.com/global/en/job"),
+    PhenomScraper("UCB", "https://careers.ucb.com/global/en/search-results?qcountry=Germany", "https://careers.ucb.com/global/en/job"),
     SuccessFactorsScraper("BioNTech", "jobs.biontech.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="de_DE"),
     WorkdayScraper("Biogen", "biibhr.wd3.myworkdayjobs.com", "biibhr", "external", search_text="Germany"),
     SuccessFactorsScraper("Servier", "jobs.servier.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="de_DE"),
@@ -2585,7 +2744,7 @@ SCRAPERS = [
     SmartRecruitersScraper("Santen", "Santen"),
     WorkdayScraper("Moderna", "modernatx.wd1.myworkdayjobs.com", "modernatx", "M_tx", search_text="Germany"),
     SuccessFactorsScraper("Idorsia", "careers.idorsia.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="en_US"),
-    PhenomScraper("Organon", "https://jobs.organon.com/us/en/search-results?keywords=Germany", "https://jobs.organon.com/us/en/job"),
+    PhenomScraper("Organon", "https://jobs.organon.com/us/en/search-results?qcountry=Germany", "https://jobs.organon.com/us/en/job"),
     WorkdayScraper("PTC Therapeutics", "ptcbio.wd5.myworkdayjobs.com", "ptcbio", "PTC_Careers", search_text="Germany"),
     SuccessFactorsScraper("Pharming", "careers.pharming.com", "/search/?q=&locationsearch=Germany", location="Germany", locale="en_US"),
     JazzHRScraper("Rhythm Pharmaceuticals", "rhythmpharmaceuticals"),
